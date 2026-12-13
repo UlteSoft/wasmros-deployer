@@ -10,22 +10,24 @@ pub struct Prepared {
     pub images: Vec<verification::FrozenFile>,
     pub waivers: BTreeMap<String, Signature>,
     pub argv: Vec<String>,
+    pub observed: Vec<wros_deployer::receipt::Module>,
 }
 
 pub fn prepare(
     vm: &Process, main: &File, bundle: &File, root: &Path, policies: &Path,
-    verifier: Option<(&PathBuf, &PathBuf)>, executing: bool,
+    verifier: Option<(&PathBuf, &PathBuf)>, executing: bool, collect_receipts: bool,
     exceptions: &BTreeMap<String, (String, Signature)>, risk: RiskReport,
 ) -> Result<Prepared> {
     let mut prepared = Prepared::default();
     if vm.libraries.ordered.is_empty() { return Ok(prepared); }
+    let material_error = |error: String| if executing { wros_deployer::manifest::offline::incomplete(error) } else { error };
     let mut total = main.metadata().map_err(|e| e.to_string())?.len();
     for (index, lib) in vm.libraries.ordered.iter().enumerate() {
         let item = format!("{}/{}", vm.id, lib.namespace);
-        let primary = verification::policy(policies, &lib.policy, root)?;
-        let secondary = verification::policy(policies, &lib.vm_policy, root)?;
-        verification::equivalent_vm_policy(&primary, &secondary)?;
-        let file = local_file(bundle, &lib.module)?;
+        let primary = verification::policy(policies, &lib.policy, root).map_err(material_error)?;
+        let secondary = verification::policy(policies, &lib.vm_policy, root).map_err(material_error)?;
+        verification::equivalent_vm_policy(&primary, &secondary).map_err(material_error)?;
+        let file = local_file(bundle, &lib.module).map_err(material_error)?;
         let remaining = libraries::MAX_IMAGE_BYTES.checked_sub(total).ok_or("Wasm image budget overflow")?;
         if file.metadata().map_err(|e| e.to_string())?.len() > remaining {
             return Err("main image and Wasm libraries exceed 256 MiB".into());
@@ -33,10 +35,10 @@ pub fn prepare(
         let mut signed = true;
         let image = if let Some((exe, scratch)) = verifier {
             let admission = verification::admit_image(exe, scratch, root, file, &lib.digest, &primary, Some(&lib.module_id))
-                .map_err(|e| format!("Wasm library {item:?}: {e}"))?;
+                .map_err(|e| material_error(format!("Wasm library {item:?}: {e}")))?;
             if admission.signature != Signature::Verified {
                 if !exceptions.get(&item).is_some_and(|(digest, kind)| digest == &lib.digest && *kind == admission.signature) {
-                    return Err(format!("{:?} signature rejected for Wasm library {item:?}", admission.signature));
+                    return Err(material_error(format!("{:?} signature rejected for Wasm library {item:?}", admission.signature)));
                 }
                 signed = false;
                 prepared.waivers.insert(lib.namespace.clone(), admission.signature);
@@ -55,6 +57,8 @@ pub fn prepare(
         }
         total += size;
         // Retain above stdio so redirection during exec cannot replace a pinned image.
+        if collect_receipts { prepared.observed.push(wros_deployer::receipt::Module { role: "library".into(), name: lib.namespace.clone(),
+            sha256: wros_deployer::receipt::hash_frozen(&image.0)? }); }
         prepared.images.push(if executing { verification::FrozenFile(supervisor::retained(image.0)?) } else { image });
         let path = if executing { libraries::image_path(index) } else { root.join(&lib.module).display().to_string() };
         if signed {

@@ -15,6 +15,7 @@ import tarfile
 import xml.etree.ElementTree as ET
 
 from qemu_supervisor import digest, pack
+from support.offline_lock import write_lock
 import unitree_sdk_application
 from vendor_qualification import cgroup
 from vendor_unitree_qemu import (ARCHIVE_SHA256, CLOCK_INTERFACES, DRIVER_INTERFACES,
@@ -228,7 +229,15 @@ def main(argv=None, *, sdk_application=False):
         if (root / folder).is_dir():
             shutil.copytree(root / folder, sandbox / folder, copy_function=os.link)
     contract = prepare_deployment(args, root, original, sdk_review)
+    shutil.copyfile(contract, root / "bundle" / contract.name)
     helper = prepare_edge_cases(root)
+    for manifest in sorted((root / "bundle").glob("*.xml")):
+        deployment = ET.parse(manifest).getroot()
+        if deployment.tag == "deployment":
+            files = [vm.get(key) for vm in deployment.findall("vm")
+                     for key in ("module", "recommendations") if vm.get(key)]
+            files.extend(driver.get("file") for driver in deployment.findall("driver"))
+            write_lock(manifest, [*files, contract.name])
     entry = Path(__file__).with_name("qemu_native_launch_guest.sh")
     shutil.copyfile(entry, root / "init")
     (root / "init").chmod(0o755)
@@ -243,6 +252,7 @@ def main(argv=None, *, sdk_application=False):
     inputs = [args.base_receipt, args.module, args.vm, args.cosign, args.sign_file,
               args.deployer, args.kernel, entry, contract, helper, review_terminal,
               args.sdk_archive, args.output / "recorded-provider", args.openssl_root / "libssl.a",
+              Path(__file__).with_name("support") / "offline_lock.py",
               args.openssl_root / "libcrypto.a", Path(__file__).with_name("support") / "unitree_attachment.cpp"]
     receipt = {"inputs": {str(path): digest(path) for path in inputs},
                "deployment_binary_sha256": digest(root / "bin/wros-deployer"),

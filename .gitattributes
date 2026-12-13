@@ -1,0 +1,2 @@
+releases/* -text
+third-parties/cargo/** -text

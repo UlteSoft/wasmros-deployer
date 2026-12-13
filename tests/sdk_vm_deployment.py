@@ -59,6 +59,7 @@ def main():
                                     args.sdk / 'share/abi/ros.json', args.kernel, args.bios,
                                     TESTS / 'sdk_vm_deployment.py', TESTS / 'ros_interface_review.py',
                                     TESTS / 'qemu_supervisor.py', TESTS / 'qemu_supervisor_guest.sh',
+                                    TESTS / 'support/offline_lock.sh',
                                     TESTS / 'clock_permissions.py', TESTS / 'wsea_preflight.py')
     }, steps=[])
 

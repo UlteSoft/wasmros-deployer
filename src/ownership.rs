@@ -283,6 +283,22 @@ pub(crate) fn claim_ids(
     }
     crate::cgroup::directory(parent)?;
     let owner = owner(parent, deployment)?;
+    let directory = registry()?;
+    if identities.len() > 128 || devices.len() > crate::devices::MAX_RULES {
+        return Err("identity/device reservation budget exceeded".into());
+    }
+    for device in devices {
+        device.revalidate()?;
+    }
+    let mut identities = identities
+        .iter()
+        .flat_map(|&(uid, gid)| [format!("uid-{uid}"), format!("gid-{gid}")])
+        .collect::<Vec<_>>();
+    identities.extend(devices.iter().map(|d| d.key().claim_name()));
+    reserve(directory, owner, &identities)
+}
+
+fn registry() -> Result<File> {
     // /run is an administrator-owned, non-aliased directory. Open its child
     // relative to the pinned descriptor; never follow a registry symlink.
     if Path::new("/run")
@@ -308,18 +324,19 @@ pub(crate) fn claim_ids(
     }
     let directory = open_at(&run, "wros-ownership", libc::O_RDONLY | libc::O_DIRECTORY)
         .map_err(|e| e.to_string())?;
-    if identities.len() > 128 || devices.len() > crate::devices::MAX_RULES {
-        return Err("identity/device reservation budget exceeded".into());
-    }
-    for device in devices {
-        device.revalidate()?;
-    }
-    let mut identities = identities
-        .iter()
-        .flat_map(|&(uid, gid)| [format!("uid-{uid}"), format!("gid-{gid}")])
-        .collect::<Vec<_>>();
-    identities.extend(devices.iter().map(|d| d.key().claim_name()));
-    reserve(directory, owner, &identities)
+    private(&directory, true)?;
+    Ok(directory)
+}
+
+/// The logical hardware lock spans the provider's entire supervised lifetime.
+/// A competing deployment cannot bypass it with a different contract or UID.
+/// This does not grant physical-device access.
+pub(crate) fn claim_driver(hardware: &str) -> Result<File> {
+    let name = format!("driver-{:x}", Sha256::digest(hardware.as_bytes()));
+    let file = open_at(&registry()?, &name, libc::O_RDWR | libc::O_CREAT).map_err(|e| e.to_string())?;
+    private(&file, false)?;
+    lock(&file).map_err(|error| format!("driver hardware owner conflict: {error}"))?;
+    Ok(file)
 }
 
 #[cfg(test)]

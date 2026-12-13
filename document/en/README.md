@@ -63,6 +63,37 @@ sha256sum driver.signed.so
 
 Unsigned and invalidly signed ELFs fail by default. In `verify` and explicit `run`, `--allow-unsigned-elf DRIVER=SHA256` and `--allow-invalid-elf-signature DRIVER=SHA256` select separate, digest-bound exceptions and emit warnings. Specify an exception separately for each affected driver ID even when drivers use identical bytes. Wasm exceptions likewise require a decision for each VM ID. Malformed envelopes, missing trust and unknown verifier errors fail even with an exception. Administrators must remove revoked or compromised certificates from the pinned ELF trust store.
 
+For an unsigned driver with an independently issued source and two-person approval,
+the operator can instead supply `--driver-trust DRIVER=/protected/driver.policy`.
+The protected policy pins the proof file, both raw 32-byte Ed25519 public keys,
+the release scope and the driver digest. `verify-driver-trust POLICY SHA256`
+checks the attestation alone; `verify` and `run` also require the native ELF
+verifier to identify the actual frozen image as unsigned. A modified, expired or
+out-of-scope proof is rejected again before launch. A signature failure cannot
+use this path as an unsigned result. The policy contains these ordered lines:
+
+```text
+WROS-DRIVER-TRUST-POLICY-1
+document=/protected/driver.proof
+document_sha256=PROOF_SHA256
+operator_key=/protected/operator.pub
+issuer_key=/protected/resources.pub
+workspace_id=WORKSPACE_UUID
+project_id=PROJECT_UUID
+resource_id=RESOURCE_UUID
+release_id=RELEASE_UUID
+operation_id=PUBLICATION_OPERATION_UUID
+policy_revision=REVISION
+manifest_sha256=MANIFEST_SHA256
+driver_file_id=FILE_UUID
+driver_sha256=DRIVER_SHA256
+```
+
+For detached WSEA v2 evidence, the protected module policy fixes each attachment
+path and digest. The deployer supplies those files to the independent verifier
+and mounts them read-only for the VM's second verification; their permissions
+must permit the selected VM identity to read them.
+
 ### Launch a read-only native provider
 
 Add an attachment inside the driver's `<driver kind="executable" ...>` element.
@@ -83,10 +114,17 @@ The deployer hashes and seals the complete signed ELF before initial verificatio
 
 ## Run reviewed VM processes
 
-The `run` command requires a root deployment supervisor and an independently provisioned cgroup v2 subtree. VM instances and providers run with distinct non-root identities. The operator reserves those OS identities for WROS. The deployer enforces [host-wide identity ownership](host-identities.md) across managers sharing the registry. Runtime and verifier executables must be protected files outside the submitted bundle.
+Before approval, pin the [offline lockfile](configuration-dependencies.md#offline-activation) in the entry XML. Keep the policy root and its private deployment state on persistent storage.
+
+For a Hub handoff, an operator can first run `authorize` with the exact same deployment, protected paths and options used for the intended start, adding `--receipt-policy-preview`. After the normal signature checks and permission review, it revalidates the reviewed files and prints `PLAN_POLICY_SHA256=<digest>`; it does not save an approval or start a process. Register that digest with the target. Changes to the reviewed files, paths, executables, decisions or exceptions require a fresh preview.
+
+An integrated trusted caller may supply `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`, followed by ordered `--receipt-module main:NAME=SHA256` and `--receipt-module library:NAME=SHA256` arguments to `run` or `authorize`. The descriptor must be a dedicated writable pipe or connected Unix stream. This integration accepts one VM, up to seven libraries and no native drivers. The deployer hashes each sealed image, compares the exact module order and the reviewed effective policy against the handoff, and sends bounded JSONL observations. `wros-deployer receipt-schema` outputs their authoritative JSON Schema. `awaiting_approval` is followed by the stated number of `permission_plan` proposals, including a prior decision when recorded; these are not approvals. A closed stream without a terminal observation requires reconciliation. A compatible interpreter VM may emit a private proof when its actual main module makes a WASI call; `running` requires that proof to match the sealed main digest. Older VMs, other backends, guests without an observed call and crash-restarting deployments may have no `running` observation. It does not assert health or business readiness. Durable `resume` can select a subset and does not issue these receipts.
+
+The `run` command requires a root deployment supervisor and an independently provisioned cgroup v2 subtree. VM instances and providers run with distinct non-root identities. The operator reserves those OS identities for WROS. The deployer enforces [host-wide identity ownership](host-identities.md) across managers sharing the registry. Runtime and verifier executables must be protected files outside the submitted bundle. The selected VM must be executable by an unprivileged identity and report the ROSv2 scene host; the deployer checks this before starting a provider.
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <vm id="body" module="body.wasm" sha256="REPLACE_WITH_64_LOWERCASE_HEX"
       policy="body.policy" vm-policy="body-vm.policy"
       recommendations="body-permissions.xml"
@@ -103,7 +141,7 @@ wros-deployer run deployment.xml --policy-root /protected/policies \
   --cgroup-parent /sys/fs/cgroup/wros.service/workloads
 ```
 
-The parent cgroup must be an empty domain, owned by root without group/other write access, with finite `memory.max`, zero `memory.swap.max`, and `cpu`, `memory` and `pids` enabled in `cgroup.subtree_control`. It remains owned by the service manager. The deployer creates its exclusive `wros-DEPLOYMENT` tree with separate VM and driver children. Without durable state, a pre-existing deployment directory is rejected, including leftovers from a dead supervisor. The separately locked recovery path below can reclaim only the exact previously approved instance set. The aggregate VM and driver memory reservations must fit the supplied parent. Keep the deployer and ultimate supervisor in separate bounded groups with their own memory headroom. Resource accounting for their images, verification buffers and logs is additional to VM reservations. Linux must support `cgroup.kill`, pidfds, `close_range`, memfd seals and the requested namespaces; unsupported isolation fails before guest execution.
+The parent cgroup must be an empty domain, owned by root without group/other write access, with finite `memory.max`, zero `memory.swap.max`, and `cpu`, `memory` and `pids` enabled in `cgroup.subtree_control`. It remains owned by the service manager. The deployer creates its exclusive `wros-DEPLOYMENT` tree with separate VM and driver children. Without durable state, a pre-existing deployment directory is rejected, including leftovers from a dead supervisor. The separately locked recovery path below can reclaim only the exact previously approved instance set. The aggregate VM and driver memory reservations must fit the supplied parent. Keep the deployer and ultimate supervisor in separate bounded groups with their own memory headroom. Resource accounting for their images, verification buffers and logs is additional to VM reservations. Linux must support `cgroup.kill`, pidfds, `close_range`, memfd seals and the requested namespaces; native attachments also require the time namespace entry in procfs. Unsupported isolation fails before guest execution.
 
 Every child first joins its assigned group, creates network, IPC, UTS, mount and cgroup namespaces, drops supplementary groups and all real/effective/saved IDs, and enables `no_new_privs`. Immutable bytes from the sealed admission image are copied to `/tmp/wros-admitted.wasm` inside a private tmpfs, then the filesystem becomes read-only before guest execution. The tmpfs limit is 257 MiB and its allocated memory is charged to the child's cgroup. The ordinary VM no-follow loader continues to reject symlinks. The underlying executable and admitted source remain pinned. Log pipes are owned by the final guest identity so the VM can reopen its own diagnostics after dropping privileges. Other inherited descriptors close on exec. This isolates resource accounting and selected OS namespaces; it is not a complete filesystem or syscall sandbox.
 
@@ -171,7 +209,7 @@ For a separately bounded manager and whole-tree service shutdown, use [Independe
 
 Add `--state-directory /protected/state/cell` to an operator-reviewed `run` invocation. The existing directory must be outside the submitted bundle, owned by root, with mode 0700 and protected ancestors. Its regular files have mode 0600 and one hard link. One exclusive lock covers admission, supervision and cleanup. Never share, copy, edit or roll back a live state directory. Each deployment needs its own state directory and delegated workload subtree.
 
-After the complete review and signature checks, the deployer stores the selected import permissions and any exact-digest signature exceptions. Automatic invocations reuse that stored decision; they do not reread recommendations or silently accept newly recommended permissions. The binding covers the exact XML bytes, absolute manifest/state/cgroup/policy paths, runtime/verifier/deployer executable hashes and both policy files. Changing those inputs requires a separate operator-reviewed deployment after the previous deployment has safely stopped. This command does not implement live updates.
+After the complete review and signature checks, the deployer stores the selected import permissions and any exact-digest signature exceptions. Automatic invocations verify the locked recommendation files and reuse the stored decisions. The binding covers the exact XML bytes, absolute manifest/state/cgroup/policy paths, runtime/verifier/deployer executable hashes and both policy files. Changing those inputs requires a separate operator-reviewed deployment after the previous deployment has safely stopped. This command does not implement live updates.
 
 The ultimate service manager may invoke the following command using the same paths and executables:
 
@@ -195,6 +233,17 @@ The record is bounded to 1 MiB, 128 instances and 256 registered permissions per
 The journal is on the deployment lifecycle path, not on each ROS/DDS, model or driver message. Durable I/O can be slow or uninterruptible, so it is not a physical emergency-stop mechanism. Systemd or an equivalent independent platform supervisor must still own startup, whole-tree shutdown and bounded restart of the management service. This release neither installs that service nor implements the strict-MVP recovery watchdog. Keep management memory and CPU headroom separate from workload budgets.
 
 ## Disposable-kernel qualification
+
+The local guest-observation test uses an empty root-owned fixture directory, a separate new protected authority directory, the VM source checkout, `wasm-as`, OpenSSL, the verifier, VM and deployer. It creates a short-lived signing authority and signed main module; keep the authority outside the fixture exposed to the workload. Run the following inside an isolated Linux environment with a root-owned, empty cgroup v2 parent, enabled `cpu`, `memory` and `pids` controllers, a finite memory limit of at least 512 MiB and `memory.swap.max=0`:
+
+```sh
+python3 tests/guest_observation_fixture.py --fixture "$FIXTURE" --authority "$AUTHORITY" \
+  --vm-source "$VM_SOURCE" --deployer "$DEPLOYER" --vm "$VM" --cosign "$COSIGN" --wasm-as "$WASM_AS"
+python3 tests/guest_execution_observation.py --fixture "$FIXTURE" --cgroup-parent "$CGROUP_PARENT"
+python3 "$VM_SOURCE/test/0073.ros-tests/guest_execution/run.py" --runtime "$VM" --wasm-as "$WASM_AS"
+```
+
+The deployer test reviews the generated permissions, observes an actual main-module WASI call, requests a supervised stop and verifies that the deployment cgroup was removed. This targeted integration test is separate from the disposable-kernel qualification below.
 
 `tests/qemu_supervisor.py` creates a fresh RAM-only Linux guest. It attaches no host disks, no shared filesystem, no physical device and no network. The runner requires the existing 64 GiB, zero-swap gate, caps guest RAM at 4 GiB and uses two emulated CPUs. Supply the official kernel and firmware, built deployer and VM, released wasm-cosign and a fresh `tests/wsea_preflight.py` fixture. Inputs and outcomes are hashed under the requested `.tmp` output directory. The native hostile peer is a test substitute; actual VM checks are separately identified in the receipt. This does not qualify five Linux ABIs, vendor hardware, systemd recovery or industrial safety certification.
 

@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:wros:deployment-observation:v1",
+  "title": "WROS local deployment observation",
+  "description": "One UTF-8 JSON object per line on a private inherited pipe or connected Unix stream. The receiver validates the entire stream, expected operation and bundle, exact module sequence and digest, contiguous sequence, permission count and indices, and legal phase transitions. A closed stream without an authoritative terminal record is an unknown outcome. Running is emitted only after the pinned runtime proves an actual main-module guest call on a private channel against the sealed module digest; it is not a health or business-readiness guarantee.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "kind", "operation_id", "bundle_digest", "sequence", "phase", "deployment", "review_binding_sha256", "policy_sha256", "modules", "permission_count", "permission_index", "permission"],
+  "properties": {
+    "version": { "const": 1 },
+    "kind": { "const": "wros-deployment-observation" },
+    "operation_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "bundle_digest": { "$ref": "#/definitions/sha256" },
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "phase": { "enum": ["awaiting_approval", "permission_plan", "verified", "permission", "approved", "deploying", "running", "stopped", "not_started", "failed_recoverable"] },
+    "deployment": { "anyOf": [{ "$ref": "#/definitions/name" }, { "type": "null" }] },
+    "review_binding_sha256": { "anyOf": [{ "$ref": "#/definitions/sha256" }, { "type": "null" }] },
+    "policy_sha256": { "anyOf": [{ "$ref": "#/definitions/sha256" }, { "type": "null" }] },
+    "modules": { "type": "array", "maxItems": 8, "items": { "$ref": "#/definitions/module" } },
+    "permission_count": { "type": "integer", "minimum": 0, "maximum": 256 },
+    "permission_index": { "anyOf": [{ "type": "integer", "minimum": 0, "maximum": 255 }, { "type": "null" }] },
+    "permission": { "anyOf": [{ "$ref": "#/definitions/permission" }, { "$ref": "#/definitions/planned_permission" }, { "type": "null" }] }
+  },
+  "allOf": [
+    { "if": { "properties": { "phase": { "const": "permission" } } }, "then": { "properties": { "permission_index": { "type": "integer" }, "permission": { "$ref": "#/definitions/permission" } } }, "else": { "if": { "properties": { "phase": { "const": "permission_plan" } } }, "then": { "properties": { "permission_index": { "type": "integer" }, "permission": { "$ref": "#/definitions/planned_permission" } } }, "else": { "properties": { "permission_index": { "type": "null" }, "permission": { "type": "null" } } } } },
+    { "if": { "properties": { "phase": { "enum": ["permission", "approved", "deploying", "running", "stopped"] } } }, "then": { "properties": { "policy_sha256": { "$ref": "#/definitions/sha256" } } } },
+    { "if": { "properties": { "phase": { "not": { "const": "failed_recoverable" } } } }, "then": { "properties": { "deployment": { "$ref": "#/definitions/name" }, "review_binding_sha256": { "$ref": "#/definitions/sha256" }, "modules": { "type": "array", "minItems": 1 } } } }
+  ],
+  "definitions": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+    "module": { "type": "object", "additionalProperties": false, "required": ["role", "name", "sha256"], "properties": {
+      "role": { "enum": ["main", "library"] }, "name": { "$ref": "#/definitions/name" }, "sha256": { "$ref": "#/definitions/sha256" }
+    } },
+    "permission": { "type": "object", "additionalProperties": false, "required": ["vm", "name", "allowed"], "properties": {
+      "vm": { "$ref": "#/definitions/name" }, "name": { "type": "string", "minLength": 1, "maxLength": 2048 }, "allowed": { "type": "boolean" }
+    } },
+    "planned_permission": { "description": "A local recommendation, not an effective grant. Null previous_allowed means no recorded prior decision.", "type": "object", "additionalProperties": false, "required": ["vm", "name", "allowed", "previous_allowed"], "properties": {
+      "vm": { "$ref": "#/definitions/name" }, "name": { "type": "string", "minLength": 1, "maxLength": 2048 }, "allowed": { "type": "boolean" }, "previous_allowed": { "type": ["boolean", "null"] }
+    } }
+  }
+}

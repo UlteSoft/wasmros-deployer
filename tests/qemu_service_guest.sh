@@ -2,6 +2,7 @@
 # Privileged tests run only inside an offline disposable QEMU guest.
 set -eu
 export PATH=/bin:/usr/bin SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
+. /bin/offline-lock.sh
 fail() { echo "QEMU_SERVICE_FAIL $*"; journalctl --no-pager -n 80 -o cat || true; poweroff -f; exit 1; }
 trap 'fail unexpected-command-failure' EXIT
 pass() { echo "CASE $1 PASS"; }
@@ -16,6 +17,7 @@ configure() {
     manifest=/bundle/$caseid.xml; state=/state/$caseid; program=/bin/wros-deployer
     mkdir -p /state/$caseid; chmod 700 /state/$caseid
     printf '<deployment id="%s"><supervisor memory-bytes="268435456" pids="64" cpu-micros="50000" cpus="0" memory-nodes="0"/><vm id="%s" module="%s" sha256="%s" policy="body.policy" memory-bytes="134217728" pids="8" uid="%s" gid="%s" restart-on-crash="%s" restart-limit="%s" restart-delay-ms="100" cpus="1" memory-nodes="1"/></deployment>\n' "$caseid" "$vmid" "$image" "$digest" "$case_uid" "$case_uid" "$crash" "$limit" > /bundle/$caseid.xml
+    fixture_lock_vms "$manifest"
 }
 command() {
     action=$1; shift
@@ -148,6 +150,7 @@ printf '<deployment-fragment><include file="parts/telemetry.xml"/></deployment-f
 printf '<deployment-fragment><vm id="body" module="unsigned.wasm" sha256="%s" policy="body.policy" recommendations="parts/rights.xml" uid="%s" gid="%s" memory-bytes="134217728" pids="8"/></deployment-fragment>\n' "$digest" "$case_uid" "$case_uid" > /bundle/parts/telemetry.xml
 printf '<recommendations><include file="parts/shared-rights.xml"/></recommendations>\n' > /bundle/parts/rights.xml
 printf '<recommendations><interface name="abi" expose="deny"/></recommendations>\n' > /bundle/parts/shared-rights.xml
+fixture_lock "$manifest" unsigned.wasm parts/cell.xml parts/telemetry.xml parts/rights.xml parts/shared-rights.xml
 authorize; install
 grep -q 'parts/shared-rights.xml' /graph-review.log || fail missing-recommendation-input
 grep -q 'parts/telemetry.xml' /graph-review.log || fail missing-deployment-input

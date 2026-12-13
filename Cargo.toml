@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["recovery-preflight"]
 recovery-preflight = ["dep:wasmparser"]
+scenario-isolated = ["recovery-preflight"]
 
 [dependencies]
 roxmltree = "=0.20.0"

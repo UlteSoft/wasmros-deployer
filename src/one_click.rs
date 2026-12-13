@@ -16,6 +16,7 @@ use crate::fast_sha256::sha256_file_fd;
 use crate::guest_imports::{inspect, require_complete, ImportAssessment};
 use crate::manifest::{
     bundle::{Bundle, Kind},
+    offline::{incomplete, manifest_path},
     deployment, local_file, native_preload_request, recommendations, reviewed_grants,
     validate_dds_grants_against_links, Deployment, Engine, Permission, Result, NATIVE_PRELOAD_REFUSED,
 };
@@ -25,6 +26,7 @@ use crate::policy_audit::{
 };
 use crate::runtime_features::Check;
 use crate::supervisor::retained;
+use crate::state::deployment::Transaction;
 use crate::verdict::Signature;
 use crate::verification::{
     admit_image, equivalent_vm_policy, policy, protected, snapshot_for_review, verify_elf_path,
@@ -413,12 +415,16 @@ fn emit_audit_json(
     Ok(())
 }
 
-pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
+pub fn cli_deploy(args: impl Iterator<Item = String>) -> Result<()> {
+    let report = Transaction::execute(|tx| deploy(args, tx))?;
+    println!("{report}");
+    Ok(())
+}
+
+fn deploy(mut args: impl Iterator<Item = String>, transaction: &mut Option<Transaction>) -> Result<String> {
     let usage = "usage: wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--yes | --confirm-manifest ID=SHA256) [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]";
     let manifest_raw = args.next().ok_or(usage)?;
-    let manifest = PathBuf::from(manifest_raw)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
+    let manifest = manifest_path(Path::new(&manifest_raw))?;
 
     let mut policy_root: Option<PathBuf> = None;
     let mut runtime_path: Option<PathBuf> = None;
@@ -560,11 +566,24 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Err("--require-signed requires --runtime-elf-signer CERT.pem".into());
     }
 
+    let root = manifest.parent().ok_or("deployment directory missing")?;
+    let bundle = crate::manifest::pin_directory(root).map_err(incomplete)?;
+    let manifest_name = Path::new(manifest.file_name().ok_or("deployment file name missing")?);
+    let mut documents = Bundle::new(&bundle);
+    let graph = documents.expand(manifest_name, Kind::Deployment).map_err(incomplete)?;
+    let plan = deployment(&graph.xml).map_err(incomplete)?;
+    let tx = transaction.insert(Transaction::plan(&policies, root, &plan, &graph.digest)?);
+    tx.prepare(&mut documents, manifest_name, &plan)?;
+    if let Some((expected_id, expected_digest)) = &confirm_manifest {
+        if &plan.id != expected_id || &graph.digest != expected_digest {
+            return Err(incomplete("manifest confirmation mismatch"));
+        }
+    }
+
     let cgroup = verify_cgroup_v2()?;
     let dev_shm_present = Path::new("/dev/shm").exists();
     let run_shm_present = Path::new("/run/shm").exists();
 
-    let root = manifest.parent().ok_or("deployment directory missing")?;
     let runtime_safe = protected(&runtime_arg, root, false)?;
     let runtime_file = File::open(&runtime_safe).map_err(|e| format!("open runtime: {e}"))?;
     let runtime_meta = runtime_file.metadata().map_err(|e| format!("stat runtime: {e}"))?;
@@ -584,25 +603,6 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
             .map(|p| protected(&p, root, false))
             .transpose()?,
     };
-
-    let bundle = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-        .map_err(|e| e.to_string())?;
-    let manifest_name = manifest.file_name().ok_or("deployment file name missing")?;
-    let mut documents = Bundle::new(&bundle);
-    let graph = documents.expand(Path::new(manifest_name), Kind::Deployment)?;
-    let plan = deployment(&graph.xml)?;
-
-    if let Some((expected_id, expected_digest)) = &confirm_manifest {
-        if &plan.id != expected_id || &graph.digest != expected_digest {
-            return Err(format!(
-                "manifest confirmation mismatch: got id={:?} sha256={}, expected id={:?} sha256={}",
-                plan.id, graph.digest, expected_id, expected_digest
-            ));
-        }
-    }
 
     for (id, (digest, _)) in &exceptions {
         let matched = plan.processes.iter().any(|vm| {
@@ -635,11 +635,11 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         if is_script {
             return Err("--runtime-elf-signer requires an ELF runtime executable".into());
         }
-        let rt_signer = protected(rt_signer_arg, root, false)?;
+        let rt_signer = protected(rt_signer_arg, root, false).map_err(incomplete)?;
         let verifier = elf_verifier
             .as_ref()
-            .ok_or("missing --elf-verifier to verify runtime ELF signature")?;
-        let verdict = verify_elf_path(verifier, &rt_signer, "executable", &runtime_safe)?;
+            .ok_or("missing --elf-verifier to verify runtime ELF signature").map_err(incomplete)?;
+        let verdict = verify_elf_path(verifier, &rt_signer, "executable", &runtime_safe).map_err(incomplete)?;
         if verdict == Signature::Verified {
             runtime_elf_verified = true;
         } else if !require_signed
@@ -649,25 +649,25 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         {
             applied_elf_waivers.insert("__runtime__".into(), (runtime_sha256.clone(), verdict));
         } else {
-            return Err(format!("{verdict:?} runtime ELF signature rejected"));
+            return Err(incomplete(format!("{verdict:?} runtime ELF signature rejected")));
         }
     }
 
     let mut driver_elfs_verified = 0usize;
     for drv in &plan.drivers {
-        let drv_file = local_file(&bundle, &drv.file)?;
+        let drv_file = local_file(&bundle, &drv.file).map_err(incomplete)?;
         if let Some(signer_rel) = &drv.elf_signer {
-            let signer = policy(&policies, signer_rel, root)?;
+            let signer = policy(&policies, signer_rel, root).map_err(incomplete)?;
             let verifier = elf_verifier
                 .as_ref()
-                .ok_or("missing --elf-verifier for declared driver ELF")?;
+                .ok_or("missing --elf-verifier for declared driver ELF").map_err(incomplete)?;
             let verdict = crate::verification::verify_elf_stream(
                 verifier,
                 &signer,
                 &drv.kind,
                 drv_file,
                 Some(&drv.digest),
-            )?;
+            ).map_err(incomplete)?;
             if verdict == Signature::Verified {
                 driver_elfs_verified += 1;
             } else if !require_signed
@@ -677,15 +677,15 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
             {
                 applied_elf_waivers.insert(drv.id.clone(), (drv.digest.clone(), verdict));
             } else {
-                return Err(format!("{verdict:?} ELF signature rejected for driver {:?}", drv.id));
+                return Err(incomplete(format!("{verdict:?} ELF signature rejected for driver {:?}", drv.id)));
             }
         } else {
             let (actual_digest, _, _) = sha256_file_fd(&drv_file, Some(512 * 1024 * 1024))?;
             if actual_digest != drv.digest {
-                return Err(format!(
+                return Err(incomplete(format!(
                     "driver {:?} digest mismatch: got {actual_digest}, expected {}",
                     drv.id, drv.digest
-                ));
+                )));
             }
             if !require_signed
                 && elf_exceptions
@@ -694,10 +694,10 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
             {
                 applied_elf_waivers.insert(drv.id.clone(), (drv.digest.clone(), Signature::Unsigned));
             } else {
-                return Err(format!(
+                return Err(incomplete(format!(
                     "SECURITY BLOCKED: driver {:?} requires elf-signer (or explicit --allow-unsigned-elf {}={} --confirm-security-warnings)",
                     drv.id, drv.id, drv.digest
-                ));
+                )));
             }
         }
     }
@@ -736,8 +736,8 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut applied_waivers = BTreeMap::new();
 
     for vm in &plan.processes {
-        let file = local_file(&bundle, &vm.module)?;
-        let primary_policy = policy(&policies, &vm.policy, root)?;
+        let file = local_file(&bundle, &vm.module).map_err(incomplete)?;
+        let primary_policy = policy(&policies, &vm.policy, root).map_err(incomplete)?;
         let verifier = cosign_exe.as_ref().zip(scratch_dir.as_ref());
 
         let (main_frozen, signed) = if let Some((exe, scratch)) = verifier {
@@ -749,7 +749,7 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &vm.digest,
                 &primary_policy,
                 vm.module_id.as_deref(),
-            )?;
+            ).map_err(incomplete)?;
             if adm.signature == Signature::Verified {
                 (adm.module, true)
             } else if exceptions
@@ -759,20 +759,20 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                 applied_waivers.insert(vm.id.clone(), (vm.digest.clone(), adm.signature));
                 (adm.module, false)
             } else {
-                return Err(format!("{:?} signature rejected for VM {:?}", adm.signature, vm.id));
+                return Err(incomplete(format!("{:?} signature rejected for VM {:?}", adm.signature, vm.id)));
             }
         } else {
             let Some((dig, kind)) = exceptions.get(&vm.id) else {
-                return Err(format!(
+                return Err(incomplete(format!(
                     "SECURITY BLOCKED: VM {:?} requires either --cosign verification or explicit --allow-unsigned {}={}",
                     vm.id, vm.id, vm.digest
-                ));
+                )));
             };
             if dig != &vm.digest || *kind != Signature::Unsigned {
                 return Err(format!("invalid waiver for unsigned VM {:?}", vm.id));
             }
             applied_waivers.insert(vm.id.clone(), (vm.digest.clone(), *kind));
-            (snapshot_for_review(file, &vm.digest)?, false)
+            (snapshot_for_review(file, &vm.digest).map_err(incomplete)?, false)
         };
 
         let effective_policy = if signed {
@@ -780,10 +780,10 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &policies,
                 vm.vm_policy
                     .as_ref()
-                    .ok_or("signed deploy requires vm-policy")?,
+                    .ok_or("signed deploy requires vm-policy").map_err(incomplete)?,
                 root,
-            )?;
-            equivalent_vm_policy(&primary_policy, &secondary)?;
+            ).map_err(incomplete)?;
+            equivalent_vm_policy(&primary_policy, &secondary).map_err(incomplete)?;
             secondary
         } else {
             primary_policy
@@ -802,10 +802,10 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         let mut link_files = Vec::with_capacity(vm.libraries.ordered.len());
         for lib in &vm.libraries.ordered {
             let item = format!("{}/{}", vm.id, lib.namespace);
-            let lib_file = local_file(&bundle, &lib.module)?;
-            let lib_primary = policy(&policies, &lib.policy, root)?;
-            let lib_sec = policy(&policies, &lib.vm_policy, root)?;
-            equivalent_vm_policy(&lib_primary, &lib_sec)?;
+            let lib_file = local_file(&bundle, &lib.module).map_err(incomplete)?;
+            let lib_primary = policy(&policies, &lib.policy, root).map_err(incomplete)?;
+            let lib_sec = policy(&policies, &lib.vm_policy, root).map_err(incomplete)?;
+            equivalent_vm_policy(&lib_primary, &lib_sec).map_err(incomplete)?;
 
             let (lib_frozen, lib_signed) = if let Some((exe, scratch)) = verifier {
                 let adm = admit_image(
@@ -816,7 +816,7 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                     &lib.digest,
                     &lib_primary,
                     Some(&lib.module_id),
-                )?;
+                ).map_err(incomplete)?;
                 if adm.signature == Signature::Verified {
                     (adm.module, Some(lib_sec))
                 } else if exceptions
@@ -826,20 +826,20 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                     applied_waivers.insert(item.clone(), (lib.digest.clone(), adm.signature));
                     (adm.module, None)
                 } else {
-                    return Err(format!("{:?} signature rejected for library {item:?}", adm.signature));
+                    return Err(incomplete(format!("{:?} signature rejected for library {item:?}", adm.signature)));
                 }
             } else {
                 let Some((dig, kind)) = exceptions.get(&item) else {
-                    return Err(format!(
+                    return Err(incomplete(format!(
                         "SECURITY BLOCKED: Wasm library {item:?} requires --cosign or explicit --allow-unsigned {item}={}",
                         lib.digest
-                    ));
+                    )));
                 };
                 if dig != &lib.digest || *kind != Signature::Unsigned {
                     return Err(format!("invalid waiver for unsigned library {item:?}"));
                 }
                 applied_waivers.insert(item.clone(), (lib.digest.clone(), *kind));
-                (snapshot_for_review(lib_file, &lib.digest)?, None)
+                (snapshot_for_review(lib_file, &lib.digest).map_err(incomplete)?, None)
             };
 
             let dup_fd = retained(lib_frozen.0.try_clone().map_err(|e| e.to_string())?)?;
@@ -862,6 +862,8 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Err(LEGACY_ROS_BYPASS_REFUSED.into());
             }
         }
+        #[cfg(feature = "scenario-isolated")]
+        crate::manifest::validate_communication_scope(&rights, false)?;
         validate_dds_grants_against_links(&vm.id, &rights, &plan.dds_links)?;
 
         let assessment = runtime_check.assess(&imports, &vm.libraries.requires, &rights)?;
@@ -950,19 +952,6 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         eprintln!("{w}");
     }
 
-    let mut dds_receipts = Vec::new();
-    if let Some(payload) = &dds_payload {
-        for link in &plan.dds_links {
-            let rec = exchange_over_link(link, payload, Duration::from_millis(dds_timeout_ms))?;
-            println!(
-                "INFO DDS link {:?} exchanged RTPS 2.5 tx={}B rx={}B with {} (domain {}, mode={})",
-                rec.link_id, rec.tx_bytes, rec.rx_bytes, rec.peer_addr, rec.domain_id, rec.security_mode
-            );
-            dds_receipts.push(rec);
-        }
-    }
-
-    documents.revalidate()?;
     let mut stage = TempStage::new()?;
     let rt_open = File::open(&runtime_safe).map_err(|e| format!("reopen runtime: {e}"))?;
     let rt_after = rt_open.metadata().map_err(|e| format!("stat runtime before launch: {e}"))?;
@@ -987,6 +976,7 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
     let attest_flags = u32::from(require_signed) | 2u32;
 
     let mut vm_audits = Vec::with_capacity(prepared_vms.len());
+    tx.activate()?;
     for (vm_idx, pvm) in prepared_vms.iter().enumerate() {
         let main_stage = stage.write_sealed_readonly(&format!("vm-{vm_idx}-main.wasm"), &pvm.main_frozen)?;
         let mut argv = vec![
@@ -1228,10 +1218,18 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
             });
         }
 
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("failed to launch hardened VM {:?}: {e}", pvm.id))?;
         drop(attestation_file);
+        if vm_idx + 1 == prepared_vms.len() {
+            if let Err(error) = tx.observe() {
+                child.kill().and_then(|_| child.wait())
+                    .map_err(|cleanup| format!("{error}, VM cleanup failed: {cleanup}"))?;
+                return Err(error);
+            }
+        }
+        let output = child.wait_with_output().map_err(|e| format!("observe VM {:?}: {e}", pvm.id))?;
         let stderr_str = String::from_utf8_lossy(&output.stderr);
         let raw_warning_absent = !stderr_str.contains("uwvm: [warning]");
         if !raw_warning_absent {
@@ -1271,6 +1269,18 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         });
     }
 
+    let mut dds_receipts = Vec::new();
+    if let Some(payload) = &dds_payload {
+        for link in &plan.dds_links {
+            let rec = exchange_over_link(link, payload, Duration::from_millis(dds_timeout_ms))?;
+            println!(
+                "INFO DDS link {:?} exchanged RTPS 2.5 tx={}B rx={}B with {} (domain {}, mode={})",
+                rec.link_id, rec.tx_bytes, rec.rx_bytes, rec.peer_addr, rec.domain_id, rec.security_mode
+            );
+            dds_receipts.push(rec);
+        }
+    }
+
     if let Some(audit_path) = &audit_output {
         emit_audit_json(
             audit_path,
@@ -1290,12 +1300,11 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
         )?;
     }
 
-    println!(
+    Ok(format!(
         "PASS wros-deployer deploy {:?}: {} VM(s), {} DDS link(s), {} security warning(s), zero ROS1/ROS2 bypass",
         plan.id,
         vm_audits.len(),
         plan.dds_links.len(),
         sec_warnings.len()
-    );
-    Ok(())
+    ))
 }

@@ -54,6 +54,32 @@ sha256sum driver.signed.so
 
 默认拒绝无签名和签名错误的 ELF。`verify` 和显式 `run` 分别用 `--allow-unsigned-elf DRIVER=SHA256` 和 `--allow-invalid-elf-signature DRIVER=SHA256` 放行匹配驱动 ID、完整摘要和拒绝原因的制品，并显示警告。即使文件内容相同，每个驱动 ID 也须单独放行。Wasm 同样按 VM ID 分别放行。损坏的封装、信任错误和未知验签失败仍会拒绝。管理员须从固定的 ELF 信任库移除已吊销或失陷的证书。
 
+对有独立来源声明和两人批准证明的无签名驱动，操作员可改用
+`--driver-trust DRIVER=/protected/driver.policy`。受保护策略固定证明文件、两把原始
+32 字节 Ed25519 公钥、发布范围和驱动摘要。`verify-driver-trust POLICY SHA256` 只检查证明；
+`verify` 和 `run` 还要求原生 ELF 验证器确认实际密封映像确实无签名。启动前再次检查证明，
+内容改变、过期或范围不符均拒绝；签名错误不能转为无签名。策略各行顺序如下：
+
+```text
+WROS-DRIVER-TRUST-POLICY-1
+document=/protected/driver.proof
+document_sha256=证明文件SHA256
+operator_key=/protected/operator.pub
+issuer_key=/protected/resources.pub
+workspace_id=空间UUID
+project_id=项目UUID
+resource_id=资源UUID
+release_id=发布版本UUID
+operation_id=发布操作UUID
+policy_revision=策略修订
+manifest_sha256=清单SHA256
+driver_file_id=驱动文件UUID
+driver_sha256=驱动文件SHA256
+```
+
+使用分离 WSEA v2 证据时，受保护模块策略固定每个附件的路径和摘要。部署器将这些文件交给
+独立验证器，并以只读方式挂入 VM 供第二次验证；文件权限须允许指定的 VM 身份读取。
+
 ### 启动只读原生提供方
 
 在可执行类型的 `<driver kind="executable" ...>` 下声明与 VM 的连接。
@@ -75,10 +101,17 @@ sha256sum driver.signed.so
 
 ## 运行已审核的 VM
 
-`run` 要求部署监管进程具有 root 身份，并使用外部服务管理器预先交付的 cgroup v2 子树。各 VM 和原生提供方使用互不相同的非 root 用户和组。操作员为 WROS 预留专用系统身份，部署器通过[宿主身份所有权登记](host-identities.md)拒绝共享登记目录的管理进程之间发生身份冲突。验签器和 VM 可执行文件必须位于提交包之外的受保护路径。
+审核前，在入口 XML 中声明[离线锁文件](configuration-dependencies.md#离线激活)。策略根目录及其私有部署状态需要持久存储。
+
+对接 Hub 时，运维可先用计划启动时完全相同的部署文件、受保护路径及参数执行 `authorize`，并加上 `--receipt-policy-preview`。完成正常签名校验和权限审核后，部署器复核文件并输出 `PLAN_POLICY_SHA256=<摘要>`，不会保存批准或启动进程。将此摘要登记到目标；审核文件、路径、可执行文件、权限决定或例外变化后需重新预览。
+
+受信本地调用方可在 `run` 或 `authorize` 时传入 `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`，以及按顺序排列的 `--receipt-module main:名称=SHA256` 和 `--receipt-module library:名称=SHA256`。描述符必须是专用的可写管道或已连接的 Unix 流。此对接仅支持一个 VM、至多七个库且不包含原生驱动。部署器重新计算密封镜像摘要，核对模块顺序与本地生效策略，再发送有界 JSONL 观测；`wros-deployer receipt-schema` 输出权威 JSON Schema。`awaiting_approval` 后紧跟指定数量的 `permission_plan` 建议项，记录存在时也会给出旧决定；建议不代表批准。流在终止观测前关闭时必须对账。兼容的解释器 VM 在主模块实际调用 WASI 时可通过私有通道提供证明，摘要与密封主模块一致时才发送 `running`。旧 VM、其他执行后端、没有观测到调用的客体或启用崩溃重启的部署可能没有 `running` 观测；此状态不表示健康或业务就绪。持久 `resume` 可以只启动其中一部分，不产生此类回执。
+
+`run` 要求部署监管进程具有 root 身份，并使用外部服务管理器预先交付的 cgroup v2 子树。各 VM 和原生提供方使用互不相同的非 root 用户和组。操作员为 WROS 预留专用系统身份，部署器通过[宿主身份所有权登记](host-identities.md)拒绝共享登记目录的管理进程之间发生身份冲突。验签器和 VM 可执行文件必须位于提交包之外的受保护路径。选定的 VM 必须允许非特权身份执行并提供 ROSv2 场景能力；部署器在启动提供方前检查该能力。
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <vm id="body" module="body.wasm" sha256="替换为64个小写十六进制字符"
       policy="body.policy" vm-policy="body-vm.policy"
       recommendations="body-permissions.xml"
@@ -95,7 +128,7 @@ wros-deployer run deployment.xml --policy-root /protected/policies \
   --cgroup-parent /sys/fs/cgroup/wros.service/workloads
 ```
 
-父 cgroup 必须是无直属进程的 domain，由 root 持有且禁止组及其他用户写入；`memory.max` 必须有限，`memory.swap.max` 必须为零，`cgroup.subtree_control` 已启用 `cpu`、`memory`、`pids`。部署器只创建自己独占的 `wros-部署名/vm-实例名` 子组，不修改祖先组。未启用持久化状态时，已有部署目录会被拒绝，包括监管进程崩溃后尚未清理的目录。下面的持久化恢复路径持有独占锁，只能回收之前已批准的实例集合。各 VM 的内存预算总和不得超出父组上限。部署器和最终监督者须使用另外受限的组，并预留各自的映像、验签缓冲和日志内存。内核缺少 `cgroup.kill`、pidfd、`close_range`、memfd 封存或所需 namespace 时，启动失败，不降低隔离要求。
+父 cgroup 必须是无直属进程的 domain，由 root 持有且禁止组及其他用户写入；`memory.max` 必须有限，`memory.swap.max` 必须为零，`cgroup.subtree_control` 已启用 `cpu`、`memory`、`pids`。部署器只创建自己独占的 `wros-部署名/vm-实例名` 子组，不修改祖先组。未启用持久化状态时，已有部署目录会被拒绝，包括监管进程崩溃后尚未清理的目录。下面的持久化恢复路径持有独占锁，只能回收之前已批准的实例集合。各 VM 的内存预算总和不得超出父组上限。部署器和最终监督者须使用另外受限的组，并预留各自的映像、验签缓冲和日志内存。内核缺少 `cgroup.kill`、pidfd、`close_range`、memfd 封存或所需 namespace 时，启动失败，不降低隔离要求；原生 attachment 还要求 procfs 提供时间命名空间条目。
 
 子进程先进入对应 cgroup，再创建 network、IPC、UTS、mount、cgroup namespace，清空附加组，设置非 root 的真实、有效和保存 UID/GID，并启用 `no_new_privs`。部署器从封存的准入映像复制字节到私有 tmpfs 的 `/tmp/wros-admitted.wasm`，在执行 VM 前将文件系统设为只读。tmpfs 上限为 257 MiB，实际分配计入子进程的 cgroup。VM 原有的拒绝符号链接规则继续生效。日志管道归最终 VM 用户所有，使日志库在降权后能重新打开自身管道。其他非指定描述符在执行时关闭。这提供资源和部分操作系统隔离，不等于完整的文件系统或系统调用沙盒。
 
@@ -159,7 +192,7 @@ SIGINT、SIGTERM 或 SIGHUP 会停止恢复，通过 pidfd 请求退出，最多
 
 在经过人工审核的 `run` 命令中加入 `--state-directory /protected/state/cell`。目录须已存在，位于提交包之外，属于 root，权限为 0700，祖先路径受保护；记录文件必须为 0600 的普通文件且只有一个硬链接。独占锁覆盖准入、执行和清理全过程。每个部署使用独立状态目录和工作负载子树；运行期间禁止复制、编辑或回滚记录。
 
-全部审核和验签通过后，部署器保存实际选定的接口权限和逐摘要签名例外。后续自动启动复用这份批准，不重新应用推荐文件。绑定内容包括 XML 原始字节、清单／状态／cgroup／策略的绝对路径、部署器／VM／验签器的二进制摘要和两份策略文件。更改这些内容后，必须先安全停止原部署，再重新人工审核新部署；这不是热更新接口。
+全部审核和验签通过后，部署器保存实际选定的接口权限和逐摘要签名例外。后续自动启动会验证锁定的推荐文件并复用已批准的决定。绑定内容包括 XML 原始字节、清单／状态／cgroup／策略的绝对路径、部署器／VM／验签器的二进制摘要和两份策略文件。更改这些内容后，必须先安全停止原部署，再重新人工审核新部署；这不是热更新接口。
 
 最终服务管理器可以使用相同路径和程序调用：
 
@@ -183,6 +216,17 @@ wros-deployer resume /protected/bundles/cell/deployment.xml \
 持久化写入只发生在部署生命周期上，不发生在每次 ROS／DDS、模型或驱动消息调用上。磁盘 I/O 可能缓慢或不可中断，因此它不承担物理急停。systemd 或等价独立平台监督者仍需负责管理服务启动、整棵进程树停机和有界重启；当前不自动安装服务，也未实现严格 MVP 恢复看门狗。管理进程需要独立的内存与 CPU 余量。
 
 ## 临时内核测试
+
+本地客体观测测试使用空的 root 所有夹具目录、独立的新建受保护签名目录、VM 源码、`wasm-as`、OpenSSL、验签器、VM 和部署器。测试生成短期签名机构与主模块，签名目录须位于提供给负载的夹具之外。以下命令在隔离的 Linux 环境中运行；指定的 root 所有 cgroup v2 父组须为空，启用 `cpu`、`memory`、`pids` 控制器，设置至少 512 MiB 的有限内存并设置 `memory.swap.max=0`：
+
+```sh
+python3 tests/guest_observation_fixture.py --fixture "$FIXTURE" --authority "$AUTHORITY" \
+  --vm-source "$VM_SOURCE" --deployer "$DEPLOYER" --vm "$VM" --cosign "$COSIGN" --wasm-as "$WASM_AS"
+python3 tests/guest_execution_observation.py --fixture "$FIXTURE" --cgroup-parent "$CGROUP_PARENT"
+python3 "$VM_SOURCE/test/0073.ros-tests/guest_execution/run.py" --runtime "$VM" --wasm-as "$WASM_AS"
+```
+
+部署器测试审核生成的权限、观测主模块实际调用 WASI、请求监管进程停机，并验证部署 cgroup 已移除。该定向集成测试独立于下面的临时内核测试。
 
 `tests/qemu_supervisor.py` 创建仅使用内存的全新 Linux 来宾，不挂载宿主磁盘、共享目录、实体设备或网络。测试必须经过现有 64 GiB、零 swap 的 cgroup；来宾内存上限为 4 GiB，使用两个模拟 CPU。参数指定官方内核及固件、构建后的部署器和 VM、发布版 wasm-cosign，以及新生成的 `tests/wsea_preflight.py` 签名夹具。输入摘要和结果写入指定的 `.tmp` 目录。原生故障程序只是测试替身，真实 VM 用例在结果中单独标明。该测试不代表五个 Linux ABI、原厂硬件、systemd 恢复或工业安全认证已经通过。
 

@@ -123,12 +123,12 @@ fn hundred_percent_risk_scoring_and_all_security_warnings() {
     // 100% universal ops + resource.observe + data.export + 36 platform codecs
     let ops = include_str!("../protocol/ros-interfaces.txt");
     let mut op_count = 0usize;
-    for op in ops.lines().filter(|l| !l.is_empty()) {
+    for op in ops.lines().filter(|op| wros_deployer::manifest::known_interface(op)) {
         assert!(matches!(operation_risk(op), Risk::Scored(0..=10, _)), "{op}");
         assert!(matches!(permission_risk(op), Risk::Scored(0..=10, _)), "{op}");
         op_count += 1;
     }
-    assert_eq!(op_count, 163);
+    assert_eq!(op_count, 163 + usize::from(cfg!(feature = "scenario-isolated")));
     for codec in [
         agibot::CODEC,
         agibot::AGILEX_CODEC,
@@ -413,8 +413,17 @@ fn cli_deploy_enforces_confirmation_max_risk_anti_bypass_and_audit_receipt() {
 </recommendations>"#,
         0o444,
     );
+    let recs = fs::read(workspace.root.join("bundle/talker.recs.xml")).unwrap();
+    let lock = format!(
+        r#"<lock version="1"><object file="talker.wasm" size="{}" sha256="{wasm_sha}"/><object file="talker.recs.xml" size="{}" sha256="{}"/></lock>"#,
+        wasm.len(), recs.len(), wros_deployer::fast_sha256::sha256_hex(&recs)
+    );
+    workspace.write("bundle/deployment.lock", lock.as_bytes(), 0o444);
+    let lock_sha = wros_deployer::fast_sha256::sha256_hex(lock.as_bytes());
+    let lock_size = lock.len();
     let dep_xml = format!(
         r#"<deployment id="deploy-e2e">
+  <lockfile file="deployment.lock" size="{lock_size}" sha256="{lock_sha}" security-generation="1"/>
   <vm id="talker" engine="interpreter" module="talker.wasm" sha256="{wasm_sha}" policy="talker.pol" recommendations="talker.recs.xml" start-on-boot="true" restart-on-crash="false" memory-bytes="67108864" pids="8" cpu-micros="20000" uid="1001" gid="1001"/>
   <dds-link id="ext_dds" vm="talker" domain-id="15" transport="udp-loopback" peer="127.0.0.1:{port}" security-mode="plaintext-loopback" max-datagram-bytes="4096" rate-limit-hz="100"/>
 </deployment>"#

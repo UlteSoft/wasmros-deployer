@@ -137,14 +137,17 @@ fn native_attachment_requires_distinct_identity_and_read_review() {
 #[test]
 fn bundle_reads_regular_files_through_the_pinned_directory() {
     use std::ffi::CString;
-    use std::fs::{self, File};
+    use std::fs;
+    use std::os::fd::AsRawFd;
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use std::path::Path;
-    use wros_deployer::manifest::{local_file, read_xml, xml_contents};
+    use wros_deployer::manifest::{local_file, pin_directory, read_xml, xml_contents};
 
     let directory = std::env::temp_dir().join(format!("wros-bundle-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
-    let root = File::open(&directory).unwrap();
+    let root = pin_directory(&directory).unwrap();
+    let flags = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0 && flags & libc::O_PATH != 0);
     let nested = directory.join("submitted");
     fs::create_dir(&nested).unwrap();
     fs::write(nested.join("deployment.xml"), config()).unwrap();
@@ -361,6 +364,9 @@ fn routes_sharing_a_vm_have_independent_ownership_and_a_single_registry_budget()
     let with_budget = |bytes| xml.replace("module=", &format!(r#"driver-budget-bytes="{bytes}" module="#));
     assert!(deployment(&with_budget(per_route * 2)).is_ok());
     assert!(deployment(&with_budget(per_route * 2 - 1)).is_err());
+    let conflict = xml.replace(r#"hardware-id="h102""#, r#"hardware-id="h101""#);
+    assert_eq!(deployment(&conflict).unwrap_err(), "driver hardware owner conflict");
+    assert_ne!(deployment(&conflict.replace("sensor102", "sensor101")).unwrap_err(), "driver hardware owner conflict");
     for denied in [
         xml.replace("sensor102", "sensor101"),
         xml.replace("drivers/d102", "drivers/d101"),

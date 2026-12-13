@@ -2,15 +2,17 @@
 use manifest::{bundle::{Bundle, Kind}, deployment, local_file, recommendations, sha256, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::os::unix::fs::OpenOptionsExt;
-use wros_deployer::{driver as native, guest_imports, manifest, service, state, supervisor, verdict::Signature, verification};
+use wros_deployer::{driver as native, driver_trust::DriverTrust, guest_imports, manifest, receipt, service, state, supervisor, verdict::Signature, verification};
+use wros_deployer::{manifest::offline, state::deployment::Transaction};
 
 mod review;
 mod wasm_library_admission;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_authorization;
 
 /// Bind every automatic invocation to the exact reviewed configuration and
-/// executable/trust-policy bytes. Recommendation files are not read on resume:
-/// the independently reviewed permission map is stored in the protected record.
+/// executable/trust-policy bytes. Resume verifies the locked recommendation
+/// files but takes the permission map from the protected approval.
 fn binding(
     deployment_digest: &str,
     manifest: &std::path::Path,
@@ -89,15 +91,68 @@ fn binding(
             add(sha256(std::fs::File::open(signer).map_err(|e| e.to_string())?)?.as_bytes());
         }
     }
+    for (name, path) in options.iter().filter(|(name, _)| name.starts_with("--driver-trust:")) {
+        let id = name.strip_prefix("--driver-trust:").unwrap();
+        let driver = plan.drivers.iter().find(|driver| driver.id == id).ok_or("driver trust policy names an absent driver")?;
+        DriverTrust::load(path, Some(root), &driver.digest)?;
+        let policy = verification::protected(path, root, false)?;
+        add(b"unsigned driver trust policy");
+        add(id.as_bytes());
+        add(policy.as_os_str().as_encoded_bytes());
+        add(sha256(std::fs::File::open(policy).map_err(|e| e.to_string())?)?.as_bytes());
+    }
     Ok(format!("{:x}", h.finalize()))
 }
 
-fn run() -> Result<()> {
-    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--yes | --confirm-manifest ID=SHA256) [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
+fn require_driver_authority(vm: &str, alias: &str, grant: &str, rights: &BTreeMap<String, bool>) -> Result<()> {
+    let allowed_imports = ["capability.open", "driver.connect", "driver.submit", "driver.result", "driver.disconnect"];
+    if rights.get(grant) != Some(&true)
+        || allowed_imports.iter().any(|name| rights.get(*name) != Some(&true))
+        || manifest::reviewed_grants(rights)?.contains_key(alias)
+    {
+        return Err(format!("VM {vm:?} requires separate reviewed driver permission and IPC imports for {alias:?}"));
+    }
+    Ok(())
+}
+
+fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
+    Transaction::execute(|tx| dispatch(receipt_out, tx))
+}
+
+fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option<Transaction>) -> Result<()> {
+    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--yes | --confirm-manifest ID=SHA256) [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
     let mut args = std::env::args().skip(1);
-    let action = args.next().ok_or(usage)?;
+    let requested_action = args.next().ok_or(usage)?;
+    if requested_action == "scenario-driver-lease-probe" {
+        #[cfg(feature = "scenario-isolated")]
+        {
+            let hardware = args.next().ok_or("missing simulation virtual hardware")?;
+            if args.next().is_some() { return Err("unexpected simulation lease probe arguments".into()); }
+            print!("{}", wros_deployer::scenario_driver_leases::probe(&hardware)?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        return Err("simulation entry is absent from this deployer build".into());
+    }
+    let scenario_preview = requested_action == "scenario-plan";
+    let simulation = requested_action == "scenario-run" || scenario_preview;
+    if simulation && !cfg!(feature = "scenario-isolated") { return Err("simulation entry is absent from this deployer build".into()); }
+    let action = if scenario_preview { "verify".to_string() } else if simulation { "run".to_string() } else { requested_action };
     if action == "deploy" {
         return wros_deployer::one_click::cli_deploy(args);
+    }
+    if action == "verify-driver-trust" {
+        let policy = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
+        let digest = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
+        if args.next().is_some() { return Err("unexpected driver trust verification argument".into()); }
+        DriverTrust::load(std::path::Path::new(&policy), None, &digest)?;
+        println!("VALID-DRIVER-TRUST-ATTESTATION");
+        return Ok(());
+    }
+    if action == "receipt-schema" {
+        if args.next().is_some() { return Err(usage.into()); }
+        print!("{}", include_str!("../protocol/deployment-observation-v1.schema.json"));
+        return Ok(());
     }
     if action == "status" {
         if args.next().as_deref() != Some("--state-directory") {
@@ -149,18 +204,44 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    let manifest = std::path::PathBuf::from(args.next().ok_or(usage)?)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
+    let executing = matches!(action.as_str(), "run" | "resume");
+    let manifest = offline::manifest_path(std::path::Path::new(&args.next().ok_or(usage)?))?;
     let mut options = BTreeMap::new();
     let mut accept_through_risk = false;
     let mut accept_threshold = None;
     let mut risk_report = None;
     let mut exceptions = BTreeMap::new();
     let mut elf_exceptions = BTreeMap::new();
+    let mut receipt_fd = None;
+    let mut receipt_operation = None;
+    let mut receipt_bundle = None;
+    let mut receipt_policy = None;
+    let mut receipt_modules = Vec::new();
+    let mut receipt_policy_preview = false;
+    let mut scenario_options = BTreeMap::new();
     while let Some(key) = args.next() {
         if manifest::native_preload_request(&key) {
             return Err(manifest::NATIVE_PRELOAD_REFUSED.into());
+        } else if simulation && matches!(key.as_str(), "--scenario-permit-fd" | "--scenario-run-id" | "--scenario-attempt-id" |
+            "--scenario-generation" | "--scenario-job-sha256" | "--scenario-plan-sha256" | "--scenario-closure-sha256" | "--scenario-witness-fd" |
+            "--scenario-rig" | "--scenario-case" | "--scenario-image-sha256" | "--scenario-production-permissions-sha256" | "--scenario-candidate-sha256" | "--scenario-dds") {
+            let value = args.next().ok_or("missing simulation option")?;
+            if scenario_options.insert(key, value).is_some() { return Err("duplicate simulation option".into()); }
+        } else if action == "authorize" && key == "--receipt-policy-preview" {
+            if receipt_policy_preview { return Err("duplicate receipt policy preview".into()); }
+            receipt_policy_preview = true;
+        } else if matches!(action.as_str(), "authorize" | "run") && key == "--receipt-module" {
+            if receipt_modules.len() >= 8 { return Err("too many receipt modules".into()); }
+            receipt_modules.push(receipt::parse_module(&args.next().ok_or("missing receipt module")?)?);
+        } else if matches!(action.as_str(), "authorize" | "run") && matches!(key.as_str(), "--receipt-fd" | "--receipt-operation" | "--receipt-bundle-digest" | "--receipt-policy-digest") {
+            let value = args.next().ok_or("missing receipt option")?;
+            match key.as_str() {
+                "--receipt-fd" if receipt_fd.is_none() => receipt_fd = Some(value.parse::<i32>().map_err(|_| "invalid receipt descriptor")?),
+                "--receipt-operation" if receipt_operation.is_none() => receipt_operation = Some(value),
+                "--receipt-bundle-digest" if receipt_bundle.is_none() => receipt_bundle = Some(value),
+                "--receipt-policy-digest" if receipt_policy.is_none() => receipt_policy = Some(value),
+                _ => return Err("duplicate receipt option".into()),
+            }
         } else if wros_deployer::dds_link::legacy_cli_flag_request(&key) {
             return Err(wros_deployer::dds_link::LEGACY_ROS_BYPASS_REFUSED.into());
         } else if action != "service" && (key == "--risk-report" || key.starts_with("--risk-report=")) {
@@ -225,14 +306,21 @@ fn run() -> Result<()> {
             {
                 return Err("duplicate signature exception for one ELF driver".into());
             }
+        } else if matches!(action.as_str(), "verify" | "run") && key == "--driver-trust" {
+            let value = args.next().ok_or("missing driver trust policy")?;
+            let (id, path) = value.split_once('=').ok_or("invalid driver trust policy")?;
+            if !manifest::libraries::identifier(id) || path.is_empty() ||
+                options.insert(format!("--driver-trust:{id}"), std::path::PathBuf::from(path)).is_some() {
+                return Err("invalid or duplicate driver trust policy".into());
+            }
         } else if key == "--policy-root" || key == "--runtime"
             || matches!(action.as_str(), "verify" | "run") && key == "--elf-verifier"
-            || action == "run" && key == "--driver-root"
+            || (action == "run" || scenario_preview) && key == "--driver-root"
             || matches!(
                 action.as_str(),
                 "verify" | "authorize" | "service" | "run" | "resume"
             ) && matches!(key.as_str(), "--cosign" | "--scratch-directory")
-            || matches!(action.as_str(), "authorize" | "service" | "run" | "resume")
+            || (scenario_preview || matches!(action.as_str(), "authorize" | "service" | "run" | "resume"))
                 && matches!(
                     key.as_str(),
                     "--cgroup-parent" | "--supervisor-cgroup" | "--state-directory"
@@ -248,6 +336,36 @@ fn run() -> Result<()> {
         } else {
             return Err(usage.into());
         }
+    }
+    #[cfg(feature = "scenario-isolated")]
+    let mut scenario_scope = if simulation && !scenario_preview { Some(scenario_authorization::Scope::new(&scenario_options)?) } else { None };
+    let rig_simulation = simulation && scenario_options.contains_key("--scenario-rig");
+    let crash_simulation = rig_simulation && scenario_options.get("--scenario-case").is_some_and(|value| value == "wasm-crash-isolation");
+    #[cfg(feature = "scenario-isolated")]
+    let mut scenario_completion: Option<scenario_authorization::Completion> = None;
+    #[cfg(feature = "scenario-isolated")]
+    let mut prepared_dds: Option<supervisor::PreparedDds> = None;
+    if simulation && (!exceptions.is_empty() || !elf_exceptions.is_empty() || options.keys().any(|key| key.starts_with("--driver-trust:")) || accept_through_risk || accept_threshold.is_some() ||
+        options.contains_key("--state-directory") || options.contains_key("--supervisor-cgroup")) {
+        return Err("simulation does not accept signature exceptions, durable approvals or automatic restart".into());
+    }
+    if scenario_preview && (scenario_options.keys().any(|key| !matches!(key.as_str(), "--scenario-rig" | "--scenario-case" | "--scenario-dds")) ||
+        !rig_simulation || !scenario_options.get("--scenario-rig").is_some_and(|value| std::path::Path::new(value).is_absolute()) ||
+        !matches!(scenario_options.get("--scenario-dds").map(String::as_str), None | Some("true") | Some("false"))) {
+        return Err("scenario-plan requires an official rig, case and valid DDS option".into());
+    }
+    #[cfg(feature = "scenario-isolated")]
+    if scenario_preview {
+        scenario_authorization::validate_rig_profile(scenario_options.get("--scenario-case").ok_or("missing simulation case")?,
+            scenario_options.get("--scenario-dds").is_some_and(|value| value == "true"))?;
+    }
+    if receipt_policy_preview && (receipt_fd.is_some() || receipt_operation.is_some() || receipt_bundle.is_some() || receipt_policy.is_some() || !receipt_modules.is_empty()) {
+        return Err("policy preview cannot issue a deployment receipt".into());
+    }
+    if receipt_fd.is_some() || receipt_operation.is_some() || receipt_bundle.is_some() || receipt_policy.is_some() || !receipt_modules.is_empty() {
+        *receipt_out = Some(receipt::Receipt::new(receipt_fd.ok_or("missing receipt descriptor")?,
+            receipt_operation.as_deref().ok_or("missing receipt operation")?, receipt_bundle.as_deref().ok_or("missing receipt bundle digest")?,
+            receipt_policy.as_deref().ok_or("missing receipt policy digest")?, receipt_modules)?);
     }
     if accept_through_risk != accept_threshold.is_some() {
         return Err("use --accept-recommendations-through-risk together with --risk-accept-threshold default|0..10".into());
@@ -275,15 +393,39 @@ fn run() -> Result<()> {
         None
     };
     let root = manifest.parent().ok_or("deployment directory missing")?;
-    let bundle = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-        .map_err(|e| e.to_string())?;
-    let manifest_name = manifest.file_name().ok_or("deployment file name missing")?;
+    let bundle_error = |e: String| if executing { offline::incomplete(e) } else { e };
+    let bundle = manifest::pin_directory(root).map_err(bundle_error)?;
+    let manifest_name = std::path::Path::new(manifest.file_name().ok_or("deployment file name missing")?);
     let mut documents = Bundle::new(&bundle);
-    let graph = documents.expand(std::path::Path::new(manifest_name), Kind::Deployment)?;
-    let plan = deployment(&graph.xml)?;
+    let graph = documents.expand(manifest_name, Kind::Deployment).map_err(bundle_error)?;
+    let mut plan = deployment(&graph.xml).map_err(bundle_error)?;
+    let mut journal = options
+        .get("--state-directory")
+        .map(|p| state::Journal::open(p, root))
+        .transpose()?;
+    if executing {
+        let tx = transaction.insert(Transaction::plan(policies, root, &plan, &graph.digest)?);
+        if let Err(error) = tx.prepare(&mut documents, manifest_name, &plan) {
+            if action == "resume" && error == offline::E_BUNDLE_INCOMPLETE {
+                eprintln!("no matching durable approval for incomplete deployment");
+            }
+            return Err(error);
+        }
+        tx.bind_driver_readers(&mut plan)?;
+    } else if plan.lockfile.is_some() {
+        let closure = offline::Closure::prepare(&mut documents, manifest_name, &plan)?;
+        plan.bind_driver_readers(&closure)?;
+    }
+    if simulation && (plan.processes.len() != 1 || plan.supervisor.is_some() || !plan.dds_links.is_empty() ||
+        plan.drivers.iter().filter_map(|driver| driver.attachment.as_ref()).any(|attachment| attachment.aimdk.is_some()) ||
+        (!rig_simulation && !plan.drivers.is_empty()) ||
+        plan.processes.iter().any(|vm| vm.libraries.ordered.len() > 7 || (!rig_simulation && (!vm.libraries.ordered.is_empty() || vm.recommendations.is_some())) || vm.boot_start || vm.crash_restart ||
+            vm.module_id.is_none() || vm.engine != if crash_simulation { manifest::Engine::Aot } else { manifest::Engine::Interpreter })) {
+        return Err("simulation deployment exceeds its approved profile".into());
+    }
+    if receipt_out.is_some() && (plan.processes.len() != 1 || !plan.drivers.is_empty() || plan.processes[0].libraries.ordered.len() > 7) {
+        return Err("receipt handoff requires one VM, at most seven libraries and no native drivers".into());
+    }
     if action == "service" {
         print!(
             "{}",
@@ -296,9 +438,8 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let executing = matches!(action.as_str(), "run" | "resume");
     let authorizing = action == "authorize";
-    let interactive = matches!(action.as_str(), "review" | "authorize" | "run");
+    let interactive = !simulation && matches!(action.as_str(), "review" | "authorize" | "run");
     if interactive {
         review::require_terminal()?;
     }
@@ -326,15 +467,18 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    let mut journal = options
-        .get("--state-directory")
-        .map(|p| state::Journal::open(p, root))
-        .transpose()?;
+    let features = if let Some((runtime, _)) = &execution {
+        let features = wros_deployer::runtime_features::Features::inspect(runtime, root)?;
+        features.require_scene()?;
+        Some(features)
+    } else {
+        None
+    };
     if (action == "resume" || authorizing) && journal.is_none() {
         return Err("authorize/resume require a durable state directory".into());
     }
-    let approved_binding = if executing || authorizing {
-        let value = binding(&manifest_digest, &manifest, &plan, &options, root)?;
+    let approved_binding = if executing || authorizing || scenario_preview {
+        let value = binding(&manifest_digest, &manifest, &plan, &options, root).map_err(bundle_error)?;
         if let Some(j) = &journal {
             if j.existing() || action == "resume" {
                 j.check(&value)?;
@@ -402,27 +546,42 @@ fn run() -> Result<()> {
             ));
         }
     }
+    for name in options.keys().filter(|name| name.starts_with("--driver-trust:")) {
+        let id = name.strip_prefix("--driver-trust:").unwrap();
+        if !plan.drivers.iter().any(|driver| driver.id == id) { return Err("driver trust policy names an absent driver".into()); }
+        if elf_exceptions.contains_key(id) { return Err("driver trust and signature waiver cannot be combined".into()); }
+    }
     let mut native_launches = BTreeMap::new();
     for driver in &plan.drivers {
+        let trust = options.get(&format!("--driver-trust:{}", driver.id))
+            .map(|path| DriverTrust::load(path, Some(root), &driver.digest)).transpose()?;
         if let Some((_, kind)) = elf_exceptions.get(&driver.id) {
             review::show_signature_exception(*kind, &driver.id, risk_report);
         }
-        if executing {
+        if executing || scenario_preview {
             let elf = options.get("--elf-verifier").ok_or("run requires --elf-verifier for native drivers")?;
             let driver_root = options.get("--driver-root").ok_or("run requires --driver-root for native drivers")?;
             let attachment = driver.attachment.as_ref().ok_or("run needs an explicit driver attachment")?;
-            let vm = attachment.vm.clone();
+            // The first client in launch order starts the single provider.
+            let vm = plan.processes.iter().find(|p| attachment.serves(&p.id))
+                .ok_or("driver has no launch client")?.id.clone();
+            if attachment.shared() {
+                println!("INFO Shared read-only driver {:?} approved clients {:?}", driver.id, attachment.clients().collect::<Vec<_>>());
+            }
             println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}ms, private network and read-only filesystem, operation {}.",
                      driver.id, vm, attachment.alias, attachment.sandbox, attachment.identity,
                      attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis, attachment.aimdk.map_or("buffer.read",|r|r.key));
             let exception = elf_exceptions.get(&driver.id).map(|(_, kind)| *kind);
-            let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception)
-                .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
+            let trusted_unsigned = trust.is_some();
+            let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception, trust)
+                .map_err(|error| bundle_error(format!("ELF driver {:?}: {error}", driver.id)))?;
             println!("INFO Driver {:?} preflight {:?} for SHA256 {}", driver.id, admitted.verdict(), driver.digest);
             if attachment.aimdk.is_some_and(|r| r.operation!="agibot.read") && admitted.verdict()!=Signature::Verified {
                 return Err("this platform endpoint requires a verified driver".into());
             }
-            if admitted.verdict() != Signature::Verified {
+            if trusted_unsigned {
+                println!("INFO Unsigned driver {:?} has a verified independent source and two-person trust attestation", driver.id);
+            } else if admitted.verdict() != Signature::Verified {
                 eprintln!("WARNING: {:?} ELF launch authorized by explicit exception for {:?} at SHA256 {}",
                           admitted.verdict(), driver.id, driver.digest);
             }
@@ -435,7 +594,14 @@ fn run() -> Result<()> {
                 .ok_or("verify requires --elf-verifier for native drivers")?;
             let verdict = verification::verify_driver(elf, scratch, root, &bundle, policies, driver)
                 .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
-            if verdict == Signature::Verified {
+            if driver.attachment.as_ref().is_some_and(|a| a.shared()) && verdict != Signature::Verified {
+                return Err("shared read-only drivers require a verified signature".into());
+            }
+            if let Some(trust) = &trust {
+                if verdict != Signature::Unsigned { return Err("driver trust applies only to a confirmed unsigned image".into()); }
+                trust.verify()?;
+                println!("INFO Unsigned driver {:?} has a verified independent source and two-person trust attestation", driver.id);
+            } else if verdict == Signature::Verified {
                 println!("INFO ELF CMS signature verified for driver {:?}", driver.id);
             } else if elf_exceptions
                 .get(&driver.id)
@@ -448,6 +614,8 @@ fn run() -> Result<()> {
                     verdict, driver.id
                 ));
             }
+        } else if trust.is_some() {
+            return Err("trusted unsigned driver requires an ELF verifier".into());
         } else if sha256(local_file(&bundle, &driver.file)?)? != driver.digest {
             return Err(format!("driver digest mismatch for {}", driver.id));
         }
@@ -455,14 +623,15 @@ fn run() -> Result<()> {
                  driver.id,driver.vendor_version,driver.kind,driver.file,driver.digest,driver.hardware_id);
     }
     let mut runtime_check = wros_deployer::runtime_features::Check {
-        runtime: options.get("--runtime").map(|p| p.as_path()), bundle: root, features: None,
+        runtime: options.get("--runtime").map(|p| p.as_path()), bundle: root, features,
     };
     let mut prepared = Vec::with_capacity(plan.processes.len());
+    let mut receipt_observed = Vec::new();
     for vm in &plan.processes {
         let module = root.join(&vm.module);
-        let file = local_file(&bundle, &vm.module)?;
-        let policy = verification::policy(policies, &vm.policy, root)?;
-        let rights = if action == "resume" {
+        let file = local_file(&bundle, &vm.module).map_err(bundle_error)?;
+        let policy = verification::policy(policies, &vm.policy, root).map_err(bundle_error)?;
+        let mut rights = if action == "resume" {
             journal.as_ref().unwrap().entry(&vm.id)?.rights.clone()
         } else {
             match &vm.recommendations {
@@ -474,6 +643,29 @@ fn run() -> Result<()> {
                 None => BTreeMap::new(),
             }
         };
+        #[cfg(feature = "scenario-isolated")]
+        {
+            if executing || authorizing || scenario_preview {
+                let isolated_dds = rig_simulation && scenario_options.get("--scenario-dds").map(String::as_str) == Some("true");
+                manifest::validate_communication_scope(&rights, isolated_dds)?;
+            }
+            if simulation && rights.keys().any(|key| matches!(manifest::Permission::from_key(key),
+                Some(manifest::Permission::SceneOperation { .. } | manifest::Permission::DdsOperation { .. }))) {
+                return Err("external scene and DDS grants are outside the isolated simulation profile".into());
+            }
+            if rig_simulation {
+                scenario_authorization::validate_communication(scenario_options.get("--scenario-case").ok_or("missing simulation case")?, &rights)?;
+            }
+        }
+        if simulation && !rig_simulation {
+            if !rights.is_empty() { return Err("simulation permission recommendations must be empty".into()); }
+            rights.insert(manifest::HIDE_ABI.into(), true);
+            rights.insert(manifest::HIDE_SELF_REPORT.into(), true);
+        }
+        if rig_simulation && (!rights.contains_key("abi") && !rights.contains_key(manifest::HIDE_ABI) ||
+            !rights.contains_key(manifest::SELF_REPORT) && !rights.contains_key(manifest::HIDE_SELF_REPORT)) {
+            return Err("simulation rig must explicitly decide the default interfaces".into());
+        }
         println!("INFO VM {:?}, module {:?}, SHA256 {}, signature policy {:?}, VM policy {:?}, memory limit {} bytes, task limit {}",vm.id,vm.module,vm.digest,vm.policy,vm.vm_policy,vm.memory_bytes,vm.pids);
         println!("INFO VM {:?} execution engine {:?}", vm.id, vm.engine);
         if let Some(policy) = vm.aot_policy {
@@ -498,7 +690,7 @@ fn run() -> Result<()> {
                 }
                 return Err("operator stop cancelled verification".into());
             }
-            let admission = admission?;
+            let admission = admission.map_err(bundle_error)?;
             let result = admission.signature;
             main_image = admission.module;
             if let Some((_, kind)) = exceptions.get(&vm.id) {
@@ -520,26 +712,31 @@ fn run() -> Result<()> {
                 secondary_verification = false;
                 eprintln!("WARNING: {:?} module admitted by explicit exception; VM verification disabled for {:?} at SHA256 {}", result, vm.id, vm.digest);
             } else {
-                return Err(format!("{:?} signature rejected for {:?}", result, vm.id));
+                return Err(bundle_error(format!("{:?} signature rejected for {:?}", result, vm.id)));
             }
         } else {
             main_image = verification::snapshot_for_review(file, &vm.digest)?;
         }
         let imports = guest_imports::inspect(&main_image.0).map_err(|e| format!("VM {:?}: {e}", vm.id))?;
         let imports = if interactive || verifier.is_some() { guest_imports::require_complete(imports)? } else { imports };
+        if simulation && !rig_simulation && !matches!(&imports, guest_imports::ImportAssessment::Complete { imports } if imports.is_empty()) {
+            return Err("simulation requires a fully assessed module with no imports".into());
+        }
         review::show_imports(&vm.id, &imports, &vm.libraries.requires, risk_report);
-        let libraries = wasm_library_admission::prepare(vm, &main_image.0, &bundle, root, policies, verifier, executing,
+        if receipt_out.is_some() { receipt_observed.push(receipt::Module { role: "main".into(), name: vm.id.clone(), sha256: receipt::hash_frozen(&main_image.0)? }); }
+        let libraries = wasm_library_admission::prepare(vm, &main_image.0, &bundle, root, policies, verifier, executing || scenario_preview, receipt_out.is_some(),
             &exceptions, risk_report)?;
-        if executing { admitted = Some(verification::FrozenFile(supervisor::retained(main_image.0)?)); }
-        let policy = if (executing || authorizing || !vm.libraries.ordered.is_empty()) && secondary_verification {
+        if receipt_out.is_some() { receipt_observed.extend(libraries.observed.iter().cloned()); }
+        if executing || scenario_preview { admitted = Some(verification::FrozenFile(supervisor::retained(main_image.0)?)); }
+        let policy = if (executing || authorizing || scenario_preview || !vm.libraries.ordered.is_empty()) && secondary_verification {
             let secondary = verification::policy(
                 policies,
-                vm.vm_policy.as_ref().ok_or(
-                    "signed run requires vm-policy with an independent VM-owned state directory",
-                )?,
+                vm.vm_policy.as_ref().ok_or_else(|| bundle_error(
+                    "signed run requires vm-policy with an independent VM-owned state directory".into(),
+                ))?,
                 root,
-            )?;
-            verification::equivalent_vm_policy(&policy, &secondary)?;
+            ).map_err(bundle_error)?;
+            verification::equivalent_vm_policy(&policy, &secondary).map_err(bundle_error)?;
             println!("INFO VM secondary verification policy {:?}; identical trust rules with a separate VM-owned rollback store",secondary);
             secondary
         } else {
@@ -556,14 +753,32 @@ fn run() -> Result<()> {
         if interactive && assessment.immutable_blocker { assessment.ensure_linkable(&vm.id)?; }
         prepared.push((vm, module, policy, rights, imports, admitted, secondary_verification, libraries));
     }
+    if let Some(receipt) = receipt_out.as_mut() {
+        receipt.admitted(&plan.id, approved_binding.as_deref().ok_or("missing review binding")?, receipt_observed)?;
+        if interactive {
+            let mut proposed = Vec::new();
+            for (vm, _, _, rights, _, _, _, _) in &prepared {
+                let prior = if let Some(saved) = journal.as_ref().filter(|saved| saved.existing()) {
+                    Some(&saved.entry(&vm.id)?.rights)
+                } else { None };
+                proposed.extend(rights.iter().map(|(permission, allowed)|
+                    (vm.id.clone(), permission.clone(), *allowed, prior.and_then(|rows| rows.get(permission).copied()))));
+            }
+            receipt.permission_plan(proposed)?;
+        }
+        receipt.emit(if interactive { "awaiting_approval" } else { "verified" })?;
+    }
     // No prompt may adopt an earlier VM before admission of its dependencies.
     let mut blocked_previews = Vec::new();
     for (vm, module, policy, mut rights, imports, admitted, secondary_verification, libraries) in prepared {
         if interactive {
             rights = review::approve(&vm.id, rights, risk_report, accept_threshold,
                 |pending| runtime_check.assess(&imports, &vm.libraries.requires, pending))?;
+            manifest::validate_dds_grants_against_links(&vm.id, &rights, &plan.dds_links)?;
+            #[cfg(feature = "scenario-isolated")]
+            if executing || authorizing { manifest::validate_communication_scope(&rights, false)?; }
             for driver in &plan.drivers {
-                if let Some(a) = driver.attachment.as_ref().filter(|a| a.vm == vm.id) {
+                if let Some(a) = driver.attachment.as_ref().filter(|a| a.serves(&vm.id)) {
                     review::approve_payload(&driver.id, &vm.id, a.request_bytes, a.response_bytes, accept_threshold)?;
                 }
             }
@@ -576,14 +791,9 @@ fn run() -> Result<()> {
             blocked_previews.push(problem);
         }
         let drivers = native_launches.remove(&vm.id).unwrap_or_default();
-        for provider in &drivers {
-            let alias = &provider.artifact.attachment.as_ref().unwrap().alias;
-            let allowed_imports = ["capability.open", "driver.connect", "driver.submit", "driver.result", "driver.disconnect"];
-            if rights.get(&provider.artifact.attachment.as_ref().unwrap().grant()) != Some(&true)
-                || allowed_imports.iter().any(|name| rights.get(*name) != Some(&true))
-                || manifest::reviewed_grants(&rights)?.contains_key(alias.as_str())
-            {
-                return Err(format!("VM {:?} requires separate reviewed driver permission and IPC imports for {alias:?}", vm.id));
+        if executing || authorizing || scenario_preview {
+            for attachment in plan.drivers.iter().filter_map(|d| d.attachment.as_ref()).filter(|a| a.serves(&vm.id)) {
+                require_driver_authority(&vm.id, &attachment.alias, &attachment.grant(), &rights)?;
             }
         }
         approved.insert(
@@ -613,7 +823,7 @@ fn run() -> Result<()> {
             vm.id.clone(),
             vm.engine.argument().into(),
             "--debug-permissions".into(),
-            "none".into(),
+            if crash_simulation { "limited" } else { "none" }.into(),
             "--debug-dump-force".into(),
             "none".into(),
             "--enable-warning".into(),
@@ -628,6 +838,7 @@ fn run() -> Result<()> {
             vm.id.clone(),
             vm.id.clone(),
         ];
+        if crash_simulation { argv.extend(["--debug-fault-action".into(), "exit".into()]); }
         if let Some(policy) = vm.aot_policy {
             argv.extend(["--runtime-llvm-jit-policy".into(), policy.into()]);
         }
@@ -643,7 +854,7 @@ fn run() -> Result<()> {
         }
         // Plan the static routes even before the supervisor creates one-use channels.
         let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref().map(|a| (d, a)))
-            .filter(|(_, a)| a.vm == vm.id && rights.get(&a.grant()) == Some(&true))
+            .filter(|(_, a)| a.serves(&vm.id) && rights.get(&a.grant()) == Some(&true))
             .collect::<Vec<_>>();
         use wros_deployer::agibot as platform;
         for (namespace, codec, version) in [
@@ -749,6 +960,10 @@ fn run() -> Result<()> {
                 Permission::LocalOperation { kind, alias, operation } => {
                     println!("INFO VM {:?} local {} resource {:?} operation {}: {}", vm.id, kind, alias, operation, decision);
                 }
+                #[cfg(feature = "scenario-isolated")]
+                Permission::Communication { kind, alias, operation } => {
+                    println!("INFO VM {:?} communication {} resource {:?} operation {}: {}", vm.id, kind, alias, operation, decision);
+                }
                 Permission::SceneOperation { kind, alias, target, binding, operation } => {
                     println!("INFO VM {:?} scene {} resource {:?} ({}, {}) operation {}: {}", vm.id, kind, alias, target, binding, operation, decision);
                 }
@@ -814,6 +1029,42 @@ fn run() -> Result<()> {
         }
     }
     if !blocked_previews.is_empty() { return Err(blocked_previews.join("\n")); }
+    #[cfg(feature = "scenario-isolated")]
+    if scenario_preview {
+        if launches.len() != 1 { return Err("scenario-plan requires exactly one VM".into()); }
+        let dds = scenario_options.get("--scenario-dds").is_some_and(|value| value == "true");
+        if dds { supervisor::validate_simulation_dds_identities(&launches)?; }
+        documents.revalidate()?;
+        let current = binding(&manifest_digest, &manifest, &plan, &options, root)?;
+        if Some(current.as_str()) != approved_binding.as_deref() { return Err("scenario review inputs changed".into()); }
+        let launch = &launches[0];
+        let rights = &approved.get(&launch.process.id).ok_or("missing reviewed simulation rights")?.rights;
+        let case = scenario_options.get("--scenario-case").ok_or("missing simulation case")?;
+        if dds { scenario_authorization::validate_communication(case, rights)?; }
+        else if case == "deployment" { scenario_authorization::require_non_ros(launch, rights)?; }
+        let (modules, drivers) = scenario_authorization::rig_facts(launch)?;
+        let rig = scenario_options.get("--scenario-rig").ok_or("missing simulation rig")?;
+        println!("SCENARIO_DEPLOYMENT_SHA256={manifest_digest}");
+        println!("SCENARIO_RIG_SHA256={}", scenario_authorization::rig_digest(std::path::Path::new(rig), root)?);
+        if dds { println!("SCENARIO_SROS_TEMPLATE_SHA256={}", scenario_authorization::template_digest(case, root)?); }
+        println!("SCENARIO_REVIEW_BINDING_SHA256={current}");
+        println!("SCENARIO_EFFECTIVE_POLICY_SHA256={}", receipt::policy_digest(&current, &approved));
+        println!("SCENARIO_MODULE_FACTS_SHA256={modules}");
+        println!("SCENARIO_DRIVER_FACTS_SHA256={drivers}");
+        if dds { println!("SCENARIO_COMMUNICATION_GRANTS_SHA256={}", scenario_authorization::communication_grants_sha256(rights)?); }
+        return Ok(());
+    }
+    if receipt_policy_preview {
+        documents.revalidate()?;
+        let current = binding(&manifest_digest, &manifest, &plan, &options, root)
+            .map_err(|error| format!("could not revalidate the reviewed policy: {error}"))?;
+        if Some(current.as_str()) != approved_binding.as_deref() { return Err("reviewed deployment changed during policy preview".into()); }
+        println!("PLAN_POLICY_SHA256={}", receipt::policy_digest(&current, &approved));
+        return Ok(());
+    }
+    if let Some(receipt) = receipt_out.as_mut() {
+        receipt.effective_policy(receipt::policy_digest(approved_binding.as_deref().ok_or("missing review binding")?, &approved), &approved)?;
+    }
     if let Some((runtime, parent)) = execution {
         if interactive {
             review::confirm_deployment(&action, &plan.id, &manifest_digest)?;
@@ -824,11 +1075,24 @@ fn run() -> Result<()> {
             }
             return Err("operator stop cancelled deployment before authorization".into());
         }
-        documents.revalidate()?;
+        documents.revalidate().map_err(bundle_error)?;
         let current_binding = binding(&manifest_digest, &manifest, &plan, &options, root)
-            .map_err(|error| format!("could not revalidate the reviewed deployment before launch: {error}"))?;
-        if Some(current_binding) != approved_binding {
-            return Err("reviewed executable, trust policy or deployment path changed before launch".into());
+            .map_err(|error| bundle_error(format!("could not revalidate the reviewed deployment before launch: {error}")))?;
+        if Some(current_binding.as_str()) != approved_binding.as_deref() {
+            return Err(bundle_error("reviewed executable, trust policy or deployment path changed before launch".into()));
+        }
+        #[cfg(feature = "scenario-isolated")]
+        if simulation {
+            let launch = launches.first().ok_or("missing sealed simulation module")?;
+            let effective = receipt::policy_digest(&current_binding, &approved);
+            let rights = &approved.get(&launch.process.id).ok_or("missing simulation effective permissions")?.rights;
+            scenario_completion = Some(scenario_scope.take().ok_or("missing simulation authorization")?.authorize(root, &manifest_digest, &current_binding, launch, &effective, rights)?);
+            documents.revalidate()?;
+            scenario_completion.as_ref().unwrap().check_rig(root)?;
+            prepared_dds = scenario_completion.as_ref().unwrap().prepare_dds(root)?;
+            if binding(&manifest_digest, &manifest, &plan, &options, root)? != current_binding || supervisor::stopping() {
+                return Err("simulation deployment changed during authorization".into());
+            }
         }
         if authorizing {
             if !options.contains_key("--supervisor-cgroup") {
@@ -845,12 +1109,17 @@ fn run() -> Result<()> {
                 state::boot_id()?,
                 approved,
             )?;
+            if let Some(receipt) = receipt_out.as_mut() { receipt.emit("approved")?; }
             println!("INFO Reviewed authority saved. No process was started. The independent supervisor may now invoke resume; changed configuration requires fresh review.");
             return Ok(());
         }
         // Exclude every competing manager before reclaim can signal a prior
         // tree or resume can consume its approval. Keep the full reviewed set
         // reserved even when only a subset has an automatic cold-start grant.
+        #[cfg(feature = "scenario-isolated")]
+        let identities = if prepared_dds.is_some() { supervisor::reserve_simulation_dds(parent, &plan.id, &launches)? }
+            else { supervisor::reserve(parent, &plan.id, &launches)? };
+        #[cfg(not(feature = "scenario-isolated"))]
         let identities = supervisor::reserve(parent, &plan.id, &launches)?;
         if let Some(j) = &mut journal {
             if j.existing() {
@@ -898,23 +1167,91 @@ fn run() -> Result<()> {
                 println!(
                     "INFO No instance has an automatic cold-start grant for this state and boot."
                 );
-                return Ok(());
+                if let Some(receipt) = receipt_out.as_mut() { receipt.emit("not_started")?; }
+                return transaction.take().ok_or("missing deployment transaction")?.not_started();
             }
         }
+        let tx = transaction.as_mut().ok_or("missing deployment transaction")?;
+        tx.activate()?;
         println!("INFO Starting reviewed VM deployment with runtime {:?}, delegated cgroup {:?}. Boot registration is not performed by this command.",runtime,parent);
-        supervisor::run_reserved(
-            &runtime,
-            parent,
-            &plan.id,
-            &launches,
-            journal.as_mut(),
-            &identities,
-        )?;
+        if let Some(receipt) = receipt_out.as_mut() { receipt.emit("deploying")?; }
+        #[cfg(feature = "scenario-isolated")]
+        let supervised = if simulation {
+            let completion = std::cell::RefCell::new(scenario_completion.as_mut().ok_or("missing simulation witness")?);
+            let mut crash = |pid, record: &str| completion.borrow_mut().crash(pid, record);
+            let mut dds_active = |worker: &supervisor::SimulationDdsObservation| completion.borrow_mut().dds_active(worker);
+            let mut dds_terminal = |code, signal, reason: &str, operations: &[supervisor::SimulationDdsOperation]|
+                completion.borrow_mut().dds_terminal(code, signal, reason, operations);
+            let dds = prepared_dds.as_ref().map(|prepared| supervisor::SimulationDdsHooks { prepared, active: &mut dds_active, terminal: &mut dds_terminal });
+            supervisor::run_reserved_simulation(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, tx,
+                receipt_out.as_mut(), &mut |pid| completion.borrow_mut().started(pid), &mut |driver| completion.borrow_mut().driver(driver),
+                &mut || completion.borrow_mut().running(),
+                if crash_simulation { Some(&mut crash) } else { None },
+                &mut |events| completion.borrow_mut().cgroup_events(events), dds)
+        } else {
+            supervisor::run_reserved_observing(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx)
+        };
+        #[cfg(not(feature = "scenario-isolated"))]
+        let supervised = supervisor::run_reserved_observing(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx);
+        #[cfg(feature = "scenario-isolated")]
+        let supervised = if let Some(completion) = scenario_completion.take() {
+            let outcome = if supervised.is_err() { "failed" } else if supervisor::stopping() { "stopped" } else { "completed" };
+            simulation_result(supervised, completion.finish(outcome))
+        } else { supervised };
+        supervised?;
+        if let Some(receipt) = receipt_out.as_mut() { receipt.emit("stopped")?; }
     }
     Ok(())
 }
+
+#[cfg(feature = "scenario-isolated")]
+fn simulation_result(supervised: Result<()>, witness: Result<()>) -> Result<()> {
+    match (supervised, witness) {
+        (Err(cause), Err(witness)) => Err(format!("{cause}; simulation witness unavailable: {witness}")),
+        (Err(cause), Ok(())) => Err(cause),
+        (Ok(()), result) => result,
+    }
+}
+
+#[cfg(all(test, feature = "scenario-isolated"))]
+mod simulation_result_tests {
+    use super::{require_driver_authority, simulation_result};
+
+    #[test]
+    fn startup_failure_is_preserved_when_no_terminal_witness_can_be_written() {
+        let error = simulation_result(Err("worker admission failed".into()), Err("witness sequence incomplete".into())).unwrap_err();
+        assert!(error.contains("worker admission failed"));
+        assert!(error.contains("witness sequence incomplete"));
+        assert!(simulation_result(Ok(()), Err("witness sequence incomplete".into())).is_err());
+    }
+
+    #[test]
+    fn sros_grants_do_not_replace_driver_authority_or_share_its_alias() {
+        let mut rights = ["capability.open", "driver.connect", "driver.submit", "driver.result", "driver.disconnect",
+            "driver/sensor/buffer.read", "communication/context/sros-context/context.open"]
+            .into_iter().map(|key| (key.to_owned(), true)).collect();
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_ok());
+        let platform_grant = wros_deployer::agibot::Route::find("1.1.0:read:/aima/hal/imu/chest/state").unwrap().grant("sensor");
+        assert!(require_driver_authority("app", "sensor", &platform_grant, &rights).is_err());
+        rights.insert(platform_grant.clone(), true);
+        assert!(require_driver_authority("app", "sensor", &platform_grant, &rights).is_ok());
+        rights.insert("driver/sensor/buffer.read".into(), false);
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
+        rights.insert("driver/sensor/buffer.read".into(), true);
+        rights.insert("driver.connect".into(), false);
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
+        rights.insert("driver.connect".into(), true);
+        rights.insert("communication/context/sensor/context.open".into(), true);
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
+    }
+}
+
 fn main() {
-    if let Err(e) = run() {
+    let mut receipt = None;
+    if let Err(e) = run(&mut receipt) {
+        if let Some(receipt) = receipt.as_mut() {
+            if receipt.fail_before_start().is_err() { eprintln!("wros-deployer: receipt delivery failed"); }
+        }
         eprintln!("wros-deployer: {e}");
         std::process::exit(1)
     }

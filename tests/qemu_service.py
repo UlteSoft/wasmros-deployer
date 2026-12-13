@@ -51,6 +51,7 @@ def main():
     inputs[str(Path(__file__).resolve())] = digest(Path(__file__).resolve())
     copy(source/'qemu_service_init.sh', '/init')
     copy(source/'qemu_service_guest.sh', '/service-test.sh')
+    copy(source/'support/offline_lock.sh', '/bin/offline-lock.sh')
     terminal_source = build_review_terminal(root)
     inputs[str(terminal_source)] = digest(terminal_source)
     for name in ('run', 'etc/systemd/system', 'var/log/journal', 'var/lib/systemd'):

@@ -34,6 +34,7 @@ clock.read
 clock.update
 communication.open.cancel
 communication.open.take
+communication.profile.describe
 context.describe
 context.open
 context.shutdown

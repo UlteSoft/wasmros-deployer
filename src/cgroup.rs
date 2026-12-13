@@ -104,6 +104,21 @@ impl Group {
     pub fn enrollment(&self) -> Result<File> {
         open_at(&self.directory, "cgroup.procs", libc::O_WRONLY)
     }
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn events_file(&self) -> Result<File> { open_at(&self.directory, "cgroup.events", libc::O_RDONLY) }
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn observed_member(&self, pid: u32) -> Result<(u64, u64)> {
+        let members = read(&self.directory, "cgroup.procs")?;
+        let mut found = 0;
+        for line in members.lines() {
+            let current = line.parse::<u32>().map_err(|_| "invalid cgroup process list")?;
+            if current == pid { found += 1; }
+        }
+        if found != 1 { return Err("driver is not in its dedicated cgroup".into()); }
+        let metadata = self.directory.metadata().map_err(|_| "driver cgroup identity unavailable")?;
+        if metadata.ino() == 0 { return Err("driver cgroup identity unavailable".into()); }
+        Ok((metadata.dev(), metadata.ino()))
+    }
     /// Detect unavailable/offlined resources again immediately before each
     /// generation starts. A requested set must be effective in full, not just
     /// intersect with the parent's allocation. Runtime hotplug may still change
@@ -261,6 +276,11 @@ impl<'a> From<&'a Process> for Workload<'a> {
     }
 }
 impl Workload<'_> {
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn dds_worker() -> Self {
+        Self { name: "dds-worker".into(), identity: Some((crate::scenario_worker::UID, crate::scenario_worker::GID)),
+            memory_bytes: 256 * 1024 * 1024, pids: 64, cpu_micros: 100_000, cpus: None, memory_nodes: None }
+    }
     pub(crate) fn driver(driver: &DriverArtifact) -> Result<Self> {
         let attachment = driver.attachment.as_ref().ok_or("missing driver attachment")?;
         Ok(Self {
@@ -275,6 +295,8 @@ impl Workload<'_> {
     }
 }
 impl Hierarchy {
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn events(&self) -> Result<String> { read(&self.root.directory, "cgroup.events") }
     /// Stop the exclusive deployment tree in one kernel operation. A failed
     /// root operation is reported even if the leaf-level fallback succeeds.
     pub(crate) fn kill(&self) -> Result<()> {

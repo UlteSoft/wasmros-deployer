@@ -18,8 +18,8 @@ pub enum Kind {
 /// A snapshot of every XML input consumed in one review. Repeated includes read
 /// the same bytes even if the filesystem changes while the operator reviews.
 pub struct Bundle<'a> {
-    directory: &'a File,
-    documents: BTreeMap<PathBuf, String>,
+    pub(super) directory: &'a File,
+    pub(super) documents: BTreeMap<PathBuf, String>,
     bytes: usize,
 }
 
@@ -34,7 +34,7 @@ impl<'a> Bundle<'a> {
         Self { directory, documents: BTreeMap::new(), bytes: 0 }
     }
 
-    fn load(&mut self, name: &Path) -> Result<&str> {
+    pub(super) fn load(&mut self, name: &Path) -> Result<&str> {
         if !self.documents.contains_key(name) {
             if self.documents.len() >= MAX_DOCUMENTS {
                 return Err("deployment XML document count exceeds budget".into());
@@ -119,8 +119,8 @@ impl<'a> Bundle<'a> {
                     }
                     children.push(Child::Include(path(attr(node, "file")?)?));
                 }
-                "supervisor" if !outer && kind == Kind::Deployment =>
-                    return Err("only the root deployment may declare a supervisor".into()),
+                "supervisor" | "lockfile" if !outer && kind == Kind::Deployment =>
+                    return Err("only the root deployment may declare a supervisor or lockfile".into()),
                 _ => children.push(Child::Declaration(node.range())),
             }
         }
