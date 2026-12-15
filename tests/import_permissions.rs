@@ -46,7 +46,7 @@ fn uses_the_exact_preview1_namespace_interface_and_clock_source_family() {
 
 #[test]
 fn unknown_providers_and_unavailable_interfaces_cannot_be_fixed_with_unrelated_grants() {
-    for (ns, field) in [("peer","answer"),("wasi_snapshot_preview1","fd_write"),("wasi","thread-spawn")] {
+    for (ns, field) in [("peer","answer"),("wasi_snapshot_preview1","sock_recv"),("wasi","thread-spawn")] {
         assert!(compare(&[(ns,field)], &[("abi",true)]).immutable_blocker);
     }
     let legacy = [("uwvm_ros1_v1", "abi_version"),("uwvm_ros2_v1", "abi_version")];
@@ -67,5 +67,22 @@ fn separately_reports_import_exposure_and_scope_of_resource_denial() {
     assert!(checked.blocked.is_empty());
     for (key, allowed) in rights {
         if !allowed { assert!(checked.warnings.iter().any(|w| w.contains(key) && w.contains("this selection")), "{key}"); }
+    }
+}
+
+#[test]
+fn preview1_output_requires_both_the_import_and_a_reviewed_stream() {
+    for field in ["fd_write", "fd_write_wasm64"] {
+        let imports = [("wasi_snapshot_preview1", field)];
+        let permission = format!("wasip1.startup.{field}");
+        let allowed = (permission.as_str(), true);
+        let unknown = compare(&imports, &[("abi", true)]);
+        assert!(!unknown.blocked.is_empty());
+        assert!(!compare(&imports, &[allowed]).blocked.is_empty());
+        assert!(!compare(&imports, &[allowed, ("wasip1.grant.args", true)]).blocked.is_empty());
+        for stream in ["wasip1.grant.stdout.write", "wasip1.grant.stderr.write"] {
+            assert!(!compare(&imports, &[(stream, true)]).blocked.is_empty());
+            assert!(compare(&imports, &[allowed, (stream, true)]).blocked.is_empty());
+        }
     }
 }

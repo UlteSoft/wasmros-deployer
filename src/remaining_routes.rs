@@ -1,4 +1,4 @@
-// Synchronized WROS platform extension contracts for the 20 remaining non-generic platforms.
+// Synchronized WROS platform extension contracts for the remaining non-generic platforms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformSpec {
     pub id: &'static str,
@@ -104,7 +104,7 @@ pub const ROS1_ROUTES: &[Route] = &[
     Route { key: "noetic@1.15.0:publish:/ros1/publish", operation: "ros1.publish", digest: [97,150,75,25,103,190,15,84,139,32,221,22,13,89,45,191,133,238,199,193,32,45,55,106,170,213,232,202,119,226,111,134] },
     Route { key: "noetic@1.15.0:read:/ros1/read", operation: "ros1.read", digest: [56,168,81,227,134,142,22,230,126,142,20,183,116,14,96,62,130,207,8,202,54,40,200,53,185,143,176,54,104,2,95,103] },
 ];
-pub const ROS2_VERSIONS: &[&str] = &["humble@2.0.0","jazzy@2.0.0"];
+pub const ROS2_VERSIONS: &[&str] = &["humble@2.0.0","jazzy@2.0.0","khi-ros2@1.0.0","melfa-ros2@1.0.0"];
 pub const ROS2_ROUTES: &[Route] = &[
     Route { key: "humble@2.0.0:call:/ros2/call", operation: "ros2.call", digest: [90,8,208,110,103,81,213,153,232,236,146,92,110,58,131,5,110,171,168,142,207,61,110,47,87,27,164,131,19,10,10,213] },
     Route { key: "humble@2.0.0:publish:/ros2/publish", operation: "ros2.publish", digest: [34,115,149,149,237,11,53,105,82,187,63,136,37,36,17,68,69,250,50,182,7,215,191,165,194,185,110,12,101,15,178,122] },
@@ -112,6 +112,17 @@ pub const ROS2_ROUTES: &[Route] = &[
     Route { key: "jazzy@2.0.0:call:/ros2/call", operation: "ros2.call", digest: [91,199,55,124,193,79,244,105,123,18,210,65,155,224,164,13,102,201,52,242,50,84,209,252,130,96,109,228,16,103,228,22] },
     Route { key: "jazzy@2.0.0:publish:/ros2/publish", operation: "ros2.publish", digest: [9,165,244,4,156,141,49,69,239,55,140,107,228,6,178,95,126,152,84,197,167,64,19,72,159,121,150,230,96,6,46,3] },
     Route { key: "jazzy@2.0.0:read:/ros2/read", operation: "ros2.read", digest: [107,152,39,141,231,147,65,204,227,97,177,23,50,183,3,58,89,163,47,135,38,72,7,184,17,137,229,140,36,38,54,11] },
+    Route { key: "khi-ros2@1.0.0:read:/khi_controller0/khi_publisher/actual_current", operation: "ros2.read", digest: [110,96,110,108,157,141,183,77,127,254,127,81,18,50,216,153,155,207,219,92,35,131,243,157,110,173,64,147,30,68,39,164] },
+    Route { key: "khi-ros2@1.0.0:read:/khi_controller0/khi_publisher/error_info", operation: "ros2.read", digest: [79,89,26,148,73,200,114,182,18,48,220,110,96,198,241,248,16,18,239,99,244,32,85,46,78,79,14,92,95,163,154,19] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/controller_type", operation: "ros2.read", digest: [51,149,192,45,230,31,176,59,233,231,145,163,41,38,79,179,97,127,0,176,112,220,213,173,50,220,44,44,54,2,88,163] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/hand_io_state", operation: "ros2.read", digest: [100,125,50,67,251,215,90,154,177,119,193,147,8,234,61,37,196,33,184,11,195,210,198,201,33,233,87,66,247,140,175,27] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/io_control_mode", operation: "ros2.read", digest: [15,5,85,185,35,149,215,240,52,64,145,229,140,62,130,38,202,136,214,142,88,251,188,4,239,125,205,59,170,197,40,130] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/io_unit_state", operation: "ros2.read", digest: [6,234,68,106,108,230,0,46,55,150,123,100,241,238,118,19,101,16,155,186,240,202,229,251,145,229,168,124,40,176,99,232] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/misc1_io_state", operation: "ros2.read", digest: [95,198,96,52,1,168,163,190,240,105,124,158,176,12,240,26,39,123,232,134,172,20,188,69,79,115,137,229,39,170,66,250] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/misc2_io_state", operation: "ros2.read", digest: [85,173,49,51,16,74,26,118,218,78,239,238,219,245,90,254,119,89,29,239,94,207,14,192,240,253,50,231,74,156,252,216] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/misc3_io_state", operation: "ros2.read", digest: [245,131,48,73,42,135,34,163,204,62,135,183,224,188,36,65,97,253,220,197,235,179,191,37,98,18,111,208,90,26,63,86] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/plc_link_io_state", operation: "ros2.read", digest: [66,134,117,17,168,175,95,128,165,239,184,120,242,155,136,194,249,78,235,232,181,60,136,143,245,106,69,152,95,70,33,249] },
+    Route { key: "melfa-ros2@1.0.0:read:/gpio_controller/safety_io_state", operation: "ros2.read", digest: [163,4,204,133,54,236,37,78,36,53,85,23,210,158,172,209,59,5,161,139,214,75,1,38,254,203,45,45,231,201,110,234] },
 ];
 pub const TROSSEN_VERSIONS: &[&str] = &["interbotix-ros2@2.0.0","interbotix@1.0.0"];
 pub const TROSSEN_ROUTES: &[Route] = &[
@@ -161,6 +172,8 @@ pub const YASKAWA_ROUTES: &[Route] = &[
     Route { key: "motoros2@0.2.0:publish:/yaskawa/publish", operation: "yaskawa.publish", digest: [124,225,60,209,8,124,74,181,217,166,237,124,151,180,118,31,10,67,240,90,56,15,189,203,53,97,114,145,15,58,215,242] },
     Route { key: "motoros2@0.2.0:read:/yaskawa/read", operation: "yaskawa.read", digest: [102,82,5,13,94,194,227,135,22,55,147,54,243,249,229,180,91,84,228,63,139,94,14,30,92,48,183,114,61,124,60,146] },
 ];
+include!("robot_state_routes.rs");
+pub const STATE_NAMESPACE: &str = "uwvm_ros_v2.platform_extension.robot_state.v1";
 pub const EXTRA_PLATFORMS: &[PlatformSpec] = &[
     PlatformSpec {
         id: "abb",
@@ -441,5 +454,20 @@ pub const EXTRA_PLATFORMS: &[PlatformSpec] = &[
         peer_attr: "yaskawa-peer-uid",
         peer_dir: "yaskawa-peers",
         routes: YASKAWA_ROUTES,
+    },
+    PlatformSpec {
+        id: "robot_state",
+        namespace: STATE_NAMESPACE,
+        codec: "robot_state.codec",
+        op_prefix: "robot_state.",
+        // A state stream must explicitly select a reviewed source and layout.
+        default_release: "",
+        versions: STATE_VERSIONS,
+        version_attr: "robot-state-version",
+        route_attr: "robot-state-route",
+        frame_attr: "robot-state-frame-bytes",
+        peer_attr: "robot-state-peer-uid",
+        peer_dir: "robot-state-peers",
+        routes: STATE_ROUTES,
     },
 ];

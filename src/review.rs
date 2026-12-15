@@ -310,8 +310,8 @@ pub fn show_deployment(plan: &Deployment, report: RiskReport) {
         let Some(attachment) = &driver.attachment else { continue };
         items.push((format!("Driver {:?} for VM {:?}, read-only sandbox {:?}", driver.id, attachment.vm, attachment.sandbox),
             Risk::Scored(7, "can execute a native process after admission with a separate identity, isolated network and no physical device access")));
-        println!("INFO Driver {:?} for VM {:?}, operation {}, request {} bytes, response {} bytes, request deadline {} ms. Alias {:?}, dedicated UID/GID {:?}.",
-            driver.id, attachment.vm, attachment.aimdk.map_or("buffer.read",|r|r.key), attachment.request_bytes, attachment.response_bytes, attachment.request_millis, attachment.alias, attachment.identity);
+        println!("INFO Driver {:?} for VM {:?}, operation {}, request {} bytes, response {} bytes, request deadline {}. Alias {:?}, dedicated UID/GID {:?}.",
+            driver.id, attachment.vm, attachment.aimdk.map_or("buffer.read",|r|r.key), attachment.request_bytes, attachment.response_bytes, attachment.request_budget(), attachment.alias, attachment.identity);
         items.push((format!("Driver {:?} request {} bytes, response {} bytes", driver.id, attachment.request_bytes, attachment.response_bytes),
             Risk::Scored(payload_risk(attachment.request_bytes, attachment.response_bytes),
                 "a larger authenticated frame can disclose more telemetry and reserve more memory at each endpoint")));

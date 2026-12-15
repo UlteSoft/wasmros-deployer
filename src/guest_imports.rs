@@ -32,6 +32,9 @@ pub fn check_host_import(namespace: &str, field: &str) -> Result<()> {
         crate::agibot::KINOVA_NAMESPACE => !matches!(field, "version" | "profile" | "wire.encode" | "wire.decode" | "feedback.submit" | "feedback.take" | "command.submit" | "command.result"),
         crate::agibot::KUKA_NAMESPACE => !matches!(field, "version" | "profile" | "wire.encode" | "wire.decode" | "feedback.submit" | "feedback.take" | "command.submit" | "command.result"),
         crate::agibot::NAMESPACE => !matches!(field, "version" | "cdr.encode" | "cdr.decode" | "feedback.submit" | "feedback.take" | "command.submit" | "command.result"),
+        crate::agibot::STATE_NAMESPACE => !matches!(
+            field, "version" | "profile" | "wire.encode" | "wire.decode" | "feedback.submit" | "feedback.take"
+        ),
         ns if crate::agibot::find_extra_by_namespace(ns).is_some() => !matches!(field, "version" | "profile" | "wire.encode" | "wire.decode" | "feedback.submit" | "feedback.take" | "command.submit" | "command.result"),
         "uwvm_ros1_v1" | "uwvm_ros2_v1" => field != "abi_version",
         "wasi_snapshot_preview1" | "wasi_unstable" => field.starts_with("sock_"),

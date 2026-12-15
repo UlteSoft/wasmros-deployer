@@ -218,8 +218,8 @@ fn main() {
     let limits = a::Limits {
         request_bytes: if aimdk.is_some(){4096}else{32},
         response_bytes: if aimdk.is_some(){4096}else{32},
-        request_ns: 180_000_000_000,
-        session_until_ns: a::monotonic_ns().unwrap() + 180_000_000_000,
+        request_ns: if aimdk.is_some() { a::NO_DEADLINE_NS } else { 180_000_000_000 },
+        session_until_ns: if aimdk.is_some() { a::NO_DEADLINE_NS } else { a::monotonic_ns().unwrap() + 180_000_000_000 },
     };
     let key = if mode == "wrong-key" {
         wrong_client.identity()
@@ -247,7 +247,9 @@ fn main() {
     let telemetry_names = ["driver.connect", "driver.submit", "driver.result", "driver.disconnect"];
     let names = if unitree { &telemetry_names[..] } else { &ordinary_names[..] };
     let (alias, resource, schema) = if let Some(route)=aimdk {
-        if route.is_kuka() { ("kuka-endpoint","robot",route.operation) } else if route.is_kinova() { ("kinova-endpoint","robot",route.operation) } else if route.is_hello_robot() { ("hello-robot-endpoint","robot",route.operation) } else if route.is_franka() { ("franka-endpoint","robot",route.operation) } else if route.is_fourier() { ("fourier-endpoint","robot",route.operation) } else if route.is_flexiv() { ("flexiv-endpoint","robot",route.operation) } else if route.is_fanuc() { ("fanuc-endpoint","robot",route.operation) } else if route.is_elephant() { ("elephant-endpoint","robot",route.operation) } else if route.is_doosan() { ("doosan-endpoint","robot",route.operation) } else if route.is_dobot() { ("dobot-endpoint","robot",route.operation) } else if route.is_deep_robotics() { ("deep-robotics-endpoint","robot",route.operation) } else if route.is_clearpath() { ("clearpath-endpoint","robot",route.operation) } else if route.is_boston_dynamics() { ("boston-dynamics-endpoint","robot",route.operation) } else if route.is_booster() { ("booster-endpoint","robot",route.operation) } else if route.is_agilex() { ("agilex-endpoint","chassis",route.operation) } else { ("aimdk-endpoint","x2",route.operation) }
+        if route.operation == "robot_state.read" { ("joint-state", "robot", route.operation) }
+        else if route.operation == "ros2.read" { ("ros2-endpoint", "robot", route.operation) }
+        else if route.is_kuka() { ("kuka-endpoint","robot",route.operation) } else if route.is_kinova() { ("kinova-endpoint","robot",route.operation) } else if route.is_hello_robot() { ("hello-robot-endpoint","robot",route.operation) } else if route.is_franka() { ("franka-endpoint","robot",route.operation) } else if route.is_fourier() { ("fourier-endpoint","robot",route.operation) } else if route.is_flexiv() { ("flexiv-endpoint","robot",route.operation) } else if route.is_fanuc() { ("fanuc-endpoint","robot",route.operation) } else if route.is_elephant() { ("elephant-endpoint","robot",route.operation) } else if route.is_doosan() { ("doosan-endpoint","robot",route.operation) } else if route.is_dobot() { ("dobot-endpoint","robot",route.operation) } else if route.is_deep_robotics() { ("deep-robotics-endpoint","robot",route.operation) } else if route.is_clearpath() { ("clearpath-endpoint","robot",route.operation) } else if route.is_boston_dynamics() { ("boston-dynamics-endpoint","robot",route.operation) } else if route.is_booster() { ("booster-endpoint","robot",route.operation) } else if route.is_agilex() { ("agilex-endpoint","chassis",route.operation) } else { ("aimdk-endpoint","x2",route.operation) }
     } else if unitree {
         ("go2-state", "go2-low-state", "buffer.read")
     } else {
@@ -270,13 +272,35 @@ fn main() {
         "1048576",
     ]);
     if let Some(route)=aimdk {
+        // The Rust state fixture has one explicitly declared custom-page
+        // secondary. Its stdin barrier still uses the primary WASIp1 ABI.
+        let mut barrier = "fd_read";
+        if route.operation == "robot_state.read" {
+            // The full-system test may use the same AOT policy as a reviewed
+            // deployment. This only affects the test launcher, never the guest
+            // image, its resource limits, or the test completion deadline.
+            if args.get(5).map(String::as_str) == Some("--runtime-aot") {
+                if let Ok(policy) = std::env::var("WROS_TEST_STATE_AOT_POLICY") {
+                    assert!(matches!(policy.as_str(), "default" | "fast-compile" | "balanced" | "max"));
+                    command.args(["--wasm-policy-global", "runtime.llvm.policy", &policy]);
+                }
+            }
+            if let Some(target) = std::env::var_os("WROS_TEST_STATE_RUST_TARGET") {
+                barrier = match target.to_str() {
+                    Some("wasm32") => "fd_read",
+                    Some("wasm64" | "wasm64_adm16") => "fd_read_wasm64",
+                    _ => panic!("invalid Robot State test target"),
+                };
+                command.args(["--wasm-policy-global", "parser.custom-page-sizes", "on"]);
+            }
+        }
         let child=route.namespace();
         command.args(["--ros-scene","robot","platform_extension",child,"enable",
                       "--ros-scene","robot","platform_extension.bind",child,alias,
                       "--ros-scene","robot","platform_extension.version",child,route.release(),
                       "--runtime-compile-threads","1","--runtime-llvm-jit-cache-path","disable",
                       "--wasip1-single-create","main","--wasip1-single-enable","main",
-                      "--wasip1-single-interface","main","fd_read","allow","--wasip1-single-grant","main","stdin.read"]);
+                      "--wasip1-single-interface","main",barrier,"allow","--wasip1-single-grant","main","stdin.read"]);
     }
     command.args(["--ros-scene-driver-channel", "robot", alias, "main"]);
     command.args([
@@ -334,6 +358,12 @@ fn main() {
     );
     if aimdk.is_some(){command.stdin(Stdio::piped());}
     children.0.push(command.spawn().unwrap());
+    // A read-only provider now pins the VM through its kernel exit event.
+    // Exercise the fixture's WASIp1 read against EOF independently. Waiting
+    // for provider exit before releasing stdin would deadlock both children.
+    if aimdk.is_some_and(|route| route.operation == "robot_state.read") {
+        drop(children.0[1].stdin.take());
+    }
     let vm = a::Peer::pin(a::Credentials {
         pid: children.0[1].id(),
         uid: vm_uid,
@@ -400,7 +430,17 @@ fn main() {
         None
     };
     let _writer = Children(writer.into_iter().collect());
-    let until = Instant::now() + Duration::from_secs(15);
+    // Full-system emulation can spend more than 15 seconds compiling a
+    // tagged memory64 guest. Bound only the test process wait, independently
+    // of the driver limits, authenticated bootstrap and guest deadline.
+    let wait_seconds = if std::env::var_os("WROS_TEST_SYSTEM_QEMU").as_deref()
+        == Some(std::ffi::OsStr::new("1")) && mode == "success"
+    {
+        90
+    } else {
+        15
+    };
+    let until = Instant::now() + Duration::from_secs(wait_seconds);
     let mut statuses = [None, None];
     while Instant::now() < until {
         for (i, child) in children.0.iter_mut().enumerate() {

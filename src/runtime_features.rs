@@ -6,15 +6,14 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::FileExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 pub struct Features { rosv2: bool, ros1: bool, ros2: bool, wasi64: bool }
 impl Features {
-    /// Ordinary ROSv2 and Preview 1 clocks are part of the managed product profile.
+    /// Ordinary ROSv2 and Preview 1 command imports are part of the managed product profile.
     /// These optional build switches also affect whether the generated CLI is accepted.
     fn optional(key: &str) -> bool {
         matches!(Permission::from_key(key), Some(Permission::LegacyRosAbi { .. }))
-            || matches!(Permission::from_key(key), Some(Permission::ClockInterface(name)) if name.ends_with("_wasm64"))
+            || matches!(Permission::from_key(key), Some(Permission::ClockInterface(name) | Permission::StartupInterface(name)) if name.ends_with("_wasm64"))
     }
 
     fn parse(report: &[u8]) -> Self {
@@ -36,7 +35,7 @@ impl Features {
     pub fn unsupported(&self, key: &str) -> bool {
         match Permission::from_key(key) {
             Some(Permission::LegacyRosAbi { host, .. }) => if host == "ros1" { !self.ros1 } else { !self.ros2 },
-            Some(Permission::ClockInterface(name)) => name.ends_with("_wasm64") && !self.wasi64,
+            Some(Permission::ClockInterface(name) | Permission::StartupInterface(name)) => name.ends_with("_wasm64") && !self.wasi64,
             _ => false,
         }
     }
@@ -71,7 +70,7 @@ impl Features {
             });
         }
         let mut child = cmd.spawn().map_err(|e| format!("could not query the selected VM build: {e}"))?;
-        let status = crate::verification::wait_child_bounded(&mut child, Duration::from_secs(10))
+        let (status, _, _) = crate::verification::wait_child(&mut child)
             .map_err(|e| format!("selected VM build report {e}"))?;
         if !status.success() {
             return Err(format!("selected VM build report failed: {status}"));
@@ -114,7 +113,14 @@ impl Check<'_> {
         let crate::guest_imports::ImportAssessment::Complete { imports } = inventory else { return Ok(result); };
         let imported: BTreeSet<_> = imports.iter().filter_map(|(ns, name)| match ns.as_str() {
             "uwvm_ros1_v1" | "uwvm_ros2_v1" => Some(format!("{ns}.{name}")),
-            "wasi_snapshot_preview1" if name.ends_with("_wasm64") => Some(format!("wasip1.{name}")),
+            "wasi_snapshot_preview1" if name.ends_with("_wasm64") => {
+                let clock = format!("wasip1.{name}");
+                if matches!(Permission::from_key(&clock), Some(Permission::ClockInterface(_))) {
+                    Some(clock)
+                } else {
+                    Some(format!("wasip1.startup.{name}"))
+                }
+            }
             _ => None,
         }).collect();
         // Legacy CLI flags themselves are compiled out with the ABI. Preview 1

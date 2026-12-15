@@ -279,7 +279,7 @@ select_sdk sdk.wasm "$sdkdigest"
 sdk_rights
 base --runtime /bin/uwvm2-ros --allow-unsigned "sdk=$sdkdigest" > /sdk-allow.log 2>&1 || { cat /sdk-allow.log; fail sdk-allowed; }
 if test -n "$sdk_aot_attribute"; then
-    grep -Fq "\"--runtime-llvm-jit-policy\", \"$sdk_aot_policy\"" /sdk-allow.log || fail aot-policy-argument
+    grep -Fq "\"--wasm-policy-global\", \"runtime.llvm.policy\", \"$sdk_aot_policy\"" /sdk-allow.log || fail aot-policy-argument
 fi
 empty; pass sdk-compiled-ros-interface-allowed
 if test -f /bundle/reviewed-interfaces.xml; then

@@ -202,6 +202,7 @@ def pause_runtime(process, runtime):
 
 def deploy(command, root, tools, modules, policies, attempt, digest, previous=''):
     interrupt = attempt == 2
+    approval = command[command.index('--confirm-manifest') + 1].removeprefix('chain=')
     audit_path = root / f'audit-{attempt}.json'
     journal = policies / '.wros-deployments/target-chain.xml'
     argv = None
@@ -219,7 +220,7 @@ def deploy(command, root, tools, modules, policies, attempt, digest, previous=''
                     if argv:
                         check_argv(argv, modules, policies)
                         attestation = argv.index('--ros-scene-deployer-attestation')
-                        require('--require-deployer-attestation' in argv and argv[attestation + 3] == digest
+                        require('--require-deployer-attestation' in argv and argv[attestation + 3] == approval
                                 and argv[attestation + 4] == sha(modules['main']), 'Incorrect VM attestation binding')
                         (root / f'vm-argv-{attempt}.json').write_text(json.dumps(argv) + '\n')
                         if not interrupt:
@@ -246,7 +247,9 @@ def deploy(command, root, tools, modules, policies, attempt, digest, previous=''
             f'No verified VM launch and successful deployment; inspect deploy-{attempt}.log')
     audit, current = json.loads(audit_path.read_bytes()), state(journal)
     vm, = audit['vms']
-    require(audit['status'] == 'PASS' and audit['deployment_id'] == 'chain' and audit['deployer_attestation_enforced']
+    require(audit['schema'] == 'wros-deploy/2' and audit['status'] == 'PASS' and audit['stage'] == 'complete'
+            and audit['deployment_id'] == 'chain' and audit['deployer_attestation_enforced']
+            and audit['approval_sha256'] == approval
             and audit['runtime_sha256'] == sha(tools['vm'].read_bytes())
             and audit['manifest_sha256'] == digest == sha(command[2].read_bytes())
             and audit['cgroup']['memory_max'] > 0 and audit['cgroup']['memory_swap_max'] == 0 and vm['seccomp_enforced']
@@ -271,7 +274,17 @@ def admit(xml, root, policies, scratch, tools, modules, log):
     require(verification.returncode == 0, f'Native WSEA admission failed; inspect {log}')
     preview, = [json.loads(line[8:]) for line in verification.stdout.splitlines() if line.startswith(b'VM argv ')]
     order = check_argv(preview, modules, policies)
-    command = [tools['deployer'], 'deploy', *arguments, '--confirm-manifest', 'chain=' + digest, '--max-risk', '0']
+    # The isolated fixture pins the reviewed inputs separately from the XML
+    # digest used for generation tracking in the deployment journal.
+    command = [tools['deployer'], 'deploy', *arguments, '--max-risk', '0']
+    approval = subprocess.run([*command, '--print-approval'], cwd=root, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
+                              env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(scratch), 'LC_ALL': 'C'})
+    with (root / log).open('ab') as stream:
+        stream.write(approval.stdout)
+    pins = re.findall(rb'^APPROVAL (chain=[0-9a-f]{64})$', approval.stdout, re.MULTILINE)
+    require(approval.returncode == 0 and len(pins) == 1, f'Approval preview failed; inspect {log}')
+    command.extend(['--confirm-manifest', pins[0].decode('ascii')])
     return command, digest, order
 
 

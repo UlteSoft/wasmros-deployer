@@ -123,11 +123,18 @@ pub struct DriverAttachment {
     pub memory_bytes: u64,
     pub pids: u32,
     pub cpu_micros: u32,
-    pub request_millis: u32,
+    /// Optional operator budget. A missing attribute imposes no deployment timer.
+    pub request_millis: Option<u64>,
     pub request_bytes: u32,
     pub response_bytes: u32,
 }
 impl DriverAttachment {
+    pub fn request_budget(&self) -> String {
+        self.request_millis.map_or_else(|| "unlimited".into(), |ms| format!("{ms} ms"))
+    }
+    pub fn request_ns(&self) -> u64 {
+        self.request_millis.map_or(crate::attachment::NO_DEADLINE_NS, |ms| ms * 1_000_000)
+    }
     pub fn clients(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.vm.as_str()).chain(self.readers.iter().map(String::as_str))
     }
@@ -278,9 +285,46 @@ pub fn known_interface(key: &str) -> bool {
     });
     table.binary_search(&key).is_ok()
 }
-/// The durable key includes the authority namespace. ROS names keep their
-/// existing spelling. Only clock imports and their independent read rights
-/// can select a Preview 1 policy; no path, descriptor or socket names qualify.
+/// Managed command startup. Every positive operation is independently
+/// reviewed. A static runtime may reference unsupported file APIs, but
+/// these can only be linked with an explicit deny decision.
+pub fn startup_grants(field: &str) -> Option<&'static [&'static str]> {
+    match field.strip_suffix("_wasm64").unwrap_or(field) {
+        "args_sizes_get" | "args_get" => Some(&["args"]),
+        "environ_get" | "environ_sizes_get" => Some(&["environ"]),
+        "proc_exit" => Some(&["proc-exit"]),
+        "fd_write" => Some(&["stdout.write", "stderr.write"]),
+        "fd_fdstat_get" | "fd_filestat_get" => Some(&["stdio.metadata"]),
+        "random_get" => Some(&["random"]),
+        "sched_yield" => Some(&["sched-yield"]),
+        "poll_oneoff" => Some(&["monotonic-timer", "realtime-timer"]),
+        "fd_prestat_get" | "fd_close" | "fd_seek" => Some(&[]),
+        "fd_filestat_set_size" | "fd_pread" | "fd_prestat_dir_name" | "fd_read" |
+        "fd_readdir" | "fd_tell" | "path_create_directory" | "path_filestat_get" |
+        "path_open" | "path_readlink" | "path_remove_directory" | "path_unlink_file"
+            => Some(&["private-workspace"]),
+        _ => None,
+    }
+}
+
+pub fn startup_allowed(field: &str, workspace: bool) -> bool {
+    startup_grants(field).is_some_and(|names| workspace || !names.contains(&"private-workspace"))
+}
+
+/// No manifest-selected host path. The supervisor creates this directory
+/// inside the new disk root, and removes it when the generation is reaped.
+pub fn append_workspace(argv: &mut Vec<String>, id: &str) {
+    let mask = |bits: &[u32]| bits.iter().fold(0u64, |value, bit| value | (1 << bit));
+    let directory = mask(&[9, 10, 13, 14, 15, 18, 19, 21, 25, 26]);
+    let child = directory | mask(&[1, 2, 3, 5, 6, 22]);
+    argv.extend(["--wasip1-single-mount-dir".into(), id.into(), "/scratch".into(), "/scratch".into(),
+                 "--wasip1-single-mount-dir-rights".into(), id.into(), "/scratch".into(),
+                 directory.to_string(), child.to_string()]);
+    for (key, value) in [("TMPDIR", "/scratch"), ("HOME", "/scratch"), ("TZ", "UTC")] {
+        argv.extend(["--wasip1-single-add-or-replace-environment".into(), id.into(), key.into(), value.into()]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission<'a> {
     RosInterface(&'a str),
@@ -289,6 +333,8 @@ pub enum Permission<'a> {
     LegacyRosAbi { host: &'static str, interface: &'static str },
     ClockInterface(&'a str),
     ClockGrant(&'a str),
+    StartupInterface(&'a str),
+    StartupGrant(&'a str),
     LocalOperation { kind: &'a str, alias: &'a str, operation: &'a str },
     #[cfg(feature = "scenario-isolated")]
     Communication { kind: &'a str, alias: &'a str, operation: &'a str },
@@ -476,6 +522,23 @@ impl<'a> Permission<'a> {
                 && valid_target && valid_wire && valid_op)
                 .then_some(Self::DdsOperation { link, kind, alias, target, wire_type, operation });
         }
+        if let Some(name) = key.strip_prefix("wasip1.startup.") {
+            let base = name.strip_suffix("_wasm64").unwrap_or(name);
+            if startup_grants(name).is_some() || matches!(base,
+                "fd_advise" | "fd_fdstat_set_flags" | "fd_filestat_set_size" | "fd_pread" |
+                "fd_prestat_dir_name" | "fd_read" | "fd_readdir" | "fd_tell" |
+                "fd_renumber" | "fd_datasync" | "fd_sync" | "path_create_directory" |
+                "path_filestat_set_times" | "path_link" | "path_remove_directory" | "path_rename" |
+                "path_symlink" | "path_filestat_get" | "path_open" | "path_readlink" | "path_unlink_file") {
+                return Some(Self::StartupInterface(name));
+            }
+            return None;
+        }
+        if let Some(name) = key.strip_prefix("wasip1.grant.") {
+            return matches!(name, "args" | "environ" | "proc-exit" | "stdout.write" |
+                "stderr.write" | "stdio.metadata" | "random" | "sched-yield" |
+                "monotonic-timer" | "realtime-timer" | "private-workspace").then_some(Self::StartupGrant(name));
+        }
         if let Some(grant) = key.strip_prefix("wasip1.clock.") {
             return match grant {
                 "realtime-clock" | "monotonic-clock" | "process-clock" | "thread-clock"
@@ -584,17 +647,16 @@ fn driver_attachment(node: Node) -> Result<DriverAttachment> {
     let identity = (number("uid")?, number("gid")?);
     let pids = number("pids")?;
     let cpu_micros = number("cpu-micros")?;
-    let request_millis = if node.attribute("request-millis").is_some() {
-        number("request-millis")?
-    } else {
-        2000
-    };
+    let request_millis = node.attribute("request-millis").map(|value| {
+        value.parse::<u64>().ok()
+            .filter(|ms| (1..=i64::MAX as u64 / 1_000_000).contains(ms))
+            .ok_or("invalid driver request duration")
+    }).transpose()?;
     let memory_bytes = attr(node, "memory-bytes")?.parse()
         .map_err(|_| "invalid driver memory budget")?;
     if [identity.0, identity.1].iter().any(|n| *n == 0 || *n == u32::MAX)
         || !(1..=65536).contains(&pids)
         || !(1000..=100_000_000).contains(&cpu_micros)
-        || !(1..=180_000).contains(&request_millis)
         || memory_bytes == 0
     {
         return Err("driver requires a non-root identity and bounded resources".into());
@@ -1218,6 +1280,19 @@ fn validate_attachments(processes: &[Process], drivers: &[DriverArtifact]) -> Re
             }
         }
     }
+    // Check after collecting every VM and driver identity so the result is
+    // independent of declaration order. The external source is a third principal.
+    for endpoint in drivers.iter().filter_map(|driver| driver.attachment.as_ref()) {
+        if endpoint.aimdk.is_some_and(|r| r.namespace() == crate::agibot::STATE_NAMESPACE) {
+            let peer = endpoint.aimdk_peer_uid.ok_or("missing state source identity")?;
+            if peer == 0 || uids.contains(&peer) {
+                return Err("robot state source requires a separate non-root identity".into());
+            }
+            if endpoint.aimdk_frame_bytes > 15381 {
+                return Err("robot state frame exceeds the maximum WRS1 record".into());
+            }
+        }
+    }
     let mut hardware = BTreeSet::new();
     if drivers.iter().any(|driver| !hardware.insert(&driver.hardware_id)) {
         return Err("driver hardware owner conflict".into());
@@ -1247,6 +1322,25 @@ pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
                     return Err("invalid interface".into());
                 }
                 (key.to_owned(), attr(n, "expose")?)
+            }
+            "wasip1-startup" => {
+                attributes(n, "wasip1-startup", &["name", "expose"])?;
+                let field = attr(n, "name")?;
+                let key = format!("wasip1.startup.{field}");
+                let expose = attr(n, "expose")?;
+                if !matches!(Permission::from_key(&key), Some(Permission::StartupInterface(_)))
+                    || (expose == "allow" && startup_grants(field).is_none()) {
+                    return Err(format!("unsupported WASIp1 startup interface or decision: {field}"));
+                }
+                (key, expose)
+            }
+            "wasip1-grant" => {
+                attributes(n, "wasip1-grant", &["name", "access"])?;
+                let key = format!("wasip1.grant.{}", attr(n, "name")?);
+                if !matches!(Permission::from_key(&key), Some(Permission::StartupGrant(_))) {
+                    return Err("unsupported WASIp1 startup grant".into());
+                }
+                (key, attr(n, "access")?)
             }
             "wasip1-clock" => {
                 attributes(n, "wasip1-clock", &["name", "access"])?;

@@ -60,7 +60,7 @@ pub fn prepare(
         if collect_receipts { prepared.observed.push(wros_deployer::receipt::Module { role: "library".into(), name: lib.namespace.clone(),
             sha256: wros_deployer::receipt::hash_frozen(&image.0)? }); }
         prepared.images.push(if executing { verification::FrozenFile(supervisor::retained(image.0)?) } else { image });
-        let path = if executing { libraries::image_path(index) } else { root.join(&lib.module).display().to_string() };
+        let path = if executing { supervisor::image_path(vm, Some(index)) } else { root.join(&lib.module).display().to_string() };
         if signed {
             prepared.argv.extend(["--secure".into(), "named-module".into(), path.clone(),
                 secondary.display().to_string(), lib.module_id.clone()]);

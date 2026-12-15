@@ -120,7 +120,7 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
 }
 
 fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option<Transaction>) -> Result<()> {
-    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--yes | --confirm-manifest ID=SHA256) [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
+    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--print-approval | --yes | --confirm-manifest ID=SHA256) [--cgroup-parent DIRECTORY] [--driver-root DIRECTORY] [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
     let mut args = std::env::args().skip(1);
     let requested_action = args.next().ok_or(usage)?;
     if requested_action == "scenario-driver-lease-probe" {
@@ -568,9 +568,9 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             if attachment.shared() {
                 println!("INFO Shared read-only driver {:?} approved clients {:?}", driver.id, attachment.clients().collect::<Vec<_>>());
             }
-            println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}ms, private network and read-only filesystem, operation {}.",
+            println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}, private network and read-only filesystem, operation {}.",
                      driver.id, vm, attachment.alias, attachment.sandbox, attachment.identity,
-                     attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis, attachment.aimdk.map_or("buffer.read",|r|r.key));
+                     attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_budget(), attachment.aimdk.map_or("buffer.read",|r|r.key));
             let exception = elf_exceptions.get(&driver.id).map(|(_, kind)| *kind);
             let trusted_unsigned = trust.is_some();
             let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception, trust)
@@ -673,7 +673,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         }
         println!("INFO VM kernel device policy: null read/write; zero/random/urandom read only; other device opens and all mknod denied. This grants no guest imports or paths.");
         println!("INFO Recommendations {:?}, cold start at boot {}, authorized crash restart {}. Motion requires fresh safety confirmation and operator approval.",vm.recommendations,vm.boot_start,vm.crash_restart);
-        println!("INFO Guest identity {:?}, CPU budget {} microseconds per 100000 microseconds, at most {} crash restarts, restart delay {} milliseconds. New network, IPC, UTS, mount and cgroup namespaces; private read-only /tmp image; no core files; at most 256 open descriptors.",vm.identity,vm.cpu_micros,vm.restart_limit,vm.restart_delay_ms);
+        println!("INFO Guest identity {:?}, CPU budget {} microseconds per 100000 microseconds, at most {} crash restarts, restart delay {} milliseconds. New network, IPC, UTS, mount and cgroup namespaces; private read-only Wasm image; no core files; at most 256 open descriptors.",vm.identity,vm.cpu_micros,vm.restart_limit,vm.restart_delay_ms);
         println!("INFO Allowed CPUs {}, memory nodes {}. Unspecified sets inherit the delegated parent; placement is not exclusive core reservation or a real-time guarantee. CPU quota can delay execution.",
                  vm.cpus.as_ref().map(ToString::to_string).unwrap_or_else(|| "inherited".into()),
                  vm.memory_nodes.as_ref().map(ToString::to_string).unwrap_or_else(|| "inherited".into()));
@@ -812,7 +812,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         );
         approved.get_mut(&vm.id).unwrap().library_waivers = libraries.waivers;
         let module = if admitted.is_some() {
-            std::path::PathBuf::from(supervisor::IMAGE_PATH)
+            std::path::PathBuf::from(supervisor::image_path(vm, None))
         } else {
             module
         };
@@ -828,6 +828,8 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             "none".into(),
             "--enable-warning".into(),
             "wros_deployer_managed".into(),
+            "--wasm-policy-global".into(), "parser.custom-page-sizes".into(), "on".into(),
+            "--wasm-policy-global".into(), "parser.threads".into(), "on".into(),
             "--runtime-memtag-mode".into(),
             "sync".into(),
             "--runtime-memtag-action".into(),
@@ -840,84 +842,29 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         ];
         if crash_simulation { argv.extend(["--debug-fault-action".into(), "exit".into()]); }
         if let Some(policy) = vm.aot_policy {
-            argv.extend(["--runtime-llvm-jit-policy".into(), policy.into()]);
+            argv.extend(["--wasm-policy-global".into(), "runtime.llvm.policy".into(), policy.into()]);
         }
         if rights.is_empty() {
             println!("INFO VM {:?} has no reviewed interface or resource permissions.", vm.id);
         }
-        for (alias, grant) in manifest::reviewed_grants(&rights)? {
-            if grant.binding == "dds-link" {
-                continue;
-            }
-            argv.extend(["--ros-scene-grant".into(), vm.id.clone(), alias.into(), grant.kind.into(),
-                         grant.target.into(), grant.binding.into(), grant.operations.join(",")]);
-        }
-        // Plan the static routes even before the supervisor creates one-use channels.
-        let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref().map(|a| (d, a)))
-            .filter(|(_, a)| a.serves(&vm.id) && rights.get(&a.grant()) == Some(&true))
-            .collect::<Vec<_>>();
-        use wros_deployer::agibot as platform;
-        for (namespace, codec, version) in [
-            (platform::NAMESPACE,platform::CODEC,&vm.aimdk_version),
-            (platform::AGILEX_NAMESPACE,platform::AGILEX_CODEC,&vm.agilex_version),
-            (platform::BOOSTER_NAMESPACE,platform::BOOSTER_CODEC,&vm.booster_version),
-            (platform::BOSTON_DYNAMICS_NAMESPACE,platform::BOSTON_DYNAMICS_CODEC,&vm.boston_dynamics_version),
-            (platform::CLEARPATH_NAMESPACE,platform::CLEARPATH_CODEC,&vm.clearpath_version),
-            (platform::DEEP_ROBOTICS_NAMESPACE,platform::DEEP_ROBOTICS_CODEC,&vm.deep_robotics_version),
-            (platform::DOBOT_NAMESPACE,platform::DOBOT_CODEC,&vm.dobot_version),
-            (platform::DOOSAN_NAMESPACE,platform::DOOSAN_CODEC,&vm.doosan_version),
-            (platform::ELEPHANT_NAMESPACE,platform::ELEPHANT_CODEC,&vm.elephant_version),
-            (platform::FANUC_NAMESPACE,platform::FANUC_CODEC,&vm.fanuc_version),
-            (platform::FLEXIV_NAMESPACE,platform::FLEXIV_CODEC,&vm.flexiv_version),
-            (platform::FOURIER_NAMESPACE,platform::FOURIER_CODEC,&vm.fourier_version),
-            (platform::FRANKA_NAMESPACE,platform::FRANKA_CODEC,&vm.franka_version),
-            (platform::HELLO_ROBOT_NAMESPACE,platform::HELLO_ROBOT_CODEC,&vm.hello_robot_version),
-            (platform::KINOVA_NAMESPACE,platform::KINOVA_CODEC,&vm.kinova_version),
-            (platform::KUKA_NAMESPACE,platform::KUKA_CODEC,&vm.kuka_version)] {
-            if let Some(version)=version {
-                argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.version".into(),namespace.into(),version.clone()]);
-            }
-            if rights.get(codec)==Some(&true) || routes.iter().any(|(_,a)|a.aimdk.is_some_and(|r|r.namespace()==namespace)) {
-                argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension".into(),namespace.into(),"enable".into()]);
-                if rights.get(codec)!=Some(&true) {
-                    argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.codec".into(),namespace.into(),"deny".into()]);
-                }
-            }
-        }
-        for spec in platform::EXTRA_PLATFORMS {
-            if let Some(version) = vm.extra_platform_versions.get(spec.id) {
-                argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension.version".into(), spec.namespace.into(), version.clone()]);
-            }
-            if rights.get(spec.codec) == Some(&true) || routes.iter().any(|(_, a)| a.aimdk.is_some_and(|r| r.namespace() == spec.namespace)) {
-                argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension".into(), spec.namespace.into(), "enable".into()]);
-                if rights.get(spec.codec) != Some(&true) {
-                    argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension.codec".into(), spec.namespace.into(), "deny".into()]);
-                }
-            }
-        }
-        if !routes.is_empty() {
-            argv.extend(["--ros-scene-driver-budget".into(), vm.id.clone(), routes.len().to_string(), vm.driver_budget_bytes.to_string()]);
-            for (driver, route) in routes {
-                argv.extend(["--ros-scene-grant".into(), vm.id.clone(), route.alias.clone(), "driver".into(),
-                    driver.hardware_id.clone(), "registered-driver".into(), native::IMPORTS.join(",")]);
-                if let Some(endpoint)=route.aimdk {
-                    if !endpoint.selected_in(vm) {
-                        return Err(format!("platform endpoint {} and the VM release disagree",endpoint.key));
-                    }
-                    argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.bind".into(),endpoint.namespace().into(),route.alias.clone()]);
-                }
-            }
-        }
+        wros_deployer::scene_routes::append(&mut argv, &plan, vm, &rights)?;
+        let private_workspace = rights.get("wasip1.grant.private-workspace") == Some(&true);
         let mut clock_policy = false;
         for (name, enabled) in rights {
             use manifest::Permission;
             let permission = Permission::from_key(&name).ok_or("unknown reviewed permission")?;
-            if matches!(permission, Permission::ClockInterface(_) | Permission::ClockGrant(_)) && !clock_policy {
+            if matches!(permission, Permission::ClockInterface(_) | Permission::ClockGrant(_) | Permission::StartupInterface(_) | Permission::StartupGrant(_)) && !clock_policy {
                 argv.extend(["--wasip1-single-create".into(), vm.id.clone(),
                              "--wasip1-single-enable".into(), vm.id.clone()]);
+                argv.extend(["--wasip1-single-noinherit-system-environment".into(), vm.id.clone()]);
                 clock_policy = true;
             }
             let decision = if enabled { "allow" } else { "deny" };
+            if let Permission::StartupInterface(field) = permission {
+                if enabled && !manifest::startup_allowed(field, private_workspace) {
+                    return Err(format!("WASIp1 startup interface {field:?} is deny-only"));
+                }
+            }
             match permission {
                 Permission::HideSelfReport | Permission::HideAbi => {
                     let interface = if permission == Permission::HideAbi { "abi" } else { manifest::SELF_REPORT };
@@ -938,11 +885,16 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
                     }
                     argv.extend([interface.into(), decision.into()]);
                 }
-                Permission::ClockInterface(name) => {
+                Permission::StartupInterface(name) | Permission::ClockInterface(name) => {
                     println!("INFO VM {:?} WASIp1 clock interface {}: {}", vm.id, name, decision);
                     argv.extend(["--wasip1-single-interface".into(), vm.id.clone(), name.into(), decision.into()]);
                 }
-                Permission::ClockGrant(name) => {
+                Permission::StartupGrant("private-workspace") => {
+                    if enabled {
+                        manifest::append_workspace(&mut argv, &vm.id);
+                    }
+                }
+                Permission::StartupGrant(name) | Permission::ClockGrant(name) => {
                     println!("INFO VM {:?} WASIp1 clock read permission {}: {}", vm.id, name, decision);
                     let option = if enabled { "--wasip1-single-grant" } else { "--wasip1-single-deny" };
                     argv.extend([option.into(), vm.id.clone(), name.into()]);
@@ -1020,11 +972,13 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         println!("VM argv {:?}", argv);
         if let Some(module) = admitted {
             launches.push(supervisor::Launch {
+                private_workspace,
                 process: vm.clone(),
                 module,
                 libraries: libraries.images,
                 arguments: argv,
                 drivers,
+                attestation: None,
             });
         }
     }
@@ -1174,6 +1128,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         let tx = transaction.as_mut().ok_or("missing deployment transaction")?;
         tx.activate()?;
         println!("INFO Starting reviewed VM deployment with runtime {:?}, delegated cgroup {:?}. Boot registration is not performed by this command.",runtime,parent);
+        let scratch = verifier.ok_or("missing supervised scratch directory")?.1.as_path();
         if let Some(receipt) = receipt_out.as_mut() { receipt.emit("deploying")?; }
         #[cfg(feature = "scenario-isolated")]
         let supervised = if simulation {
@@ -1183,16 +1138,16 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             let mut dds_terminal = |code, signal, reason: &str, operations: &[supervisor::SimulationDdsOperation]|
                 completion.borrow_mut().dds_terminal(code, signal, reason, operations);
             let dds = prepared_dds.as_ref().map(|prepared| supervisor::SimulationDdsHooks { prepared, active: &mut dds_active, terminal: &mut dds_terminal });
-            supervisor::run_reserved_simulation(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, tx,
+            supervisor::run_reserved_simulation(&runtime, scratch, parent, &plan.id, &launches, journal.as_mut(), &identities, tx,
                 receipt_out.as_mut(), &mut |pid| completion.borrow_mut().started(pid), &mut |driver| completion.borrow_mut().driver(driver),
                 &mut || completion.borrow_mut().running(),
                 if crash_simulation { Some(&mut crash) } else { None },
                 &mut |events| completion.borrow_mut().cgroup_events(events), dds)
         } else {
-            supervisor::run_reserved_observing(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx)
+            supervisor::run_reserved_observing(&runtime, scratch, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx)
         };
         #[cfg(not(feature = "scenario-isolated"))]
-        let supervised = supervisor::run_reserved_observing(&runtime, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx);
+        let supervised = supervisor::run_reserved_observing(&runtime, scratch, parent, &plan.id, &launches, journal.as_mut(), &identities, receipt_out.as_mut(), tx);
         #[cfg(feature = "scenario-isolated")]
         let supervised = if let Some(completion) = scenario_completion.take() {
             let outcome = if supervised.is_err() { "failed" } else if supervisor::stopping() { "stopped" } else { "completed" };

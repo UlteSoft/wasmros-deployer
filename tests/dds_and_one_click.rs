@@ -385,25 +385,12 @@ fn cli_deploy_enforces_confirmation_max_risk_anti_bypass_and_audit_receipt() {
         0o755,
     );
 
-    // Spawn in-test RTPS loopback responder so --dds-exchange-payload exercises real UDP exchange.
+    // Reserve the endpoint while building the reviewed configuration.
     let server = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
     server
         .set_read_timeout(Some(Duration::from_millis(2000)))
         .unwrap();
     let port = server.local_addr().unwrap().port();
-    let srv_thread = thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let (n, peer) = server.recv_from(&mut buf).unwrap();
-        let req = validate_rtps_packet(&buf[..n], 4096).unwrap();
-        let reply = build_rtps_data_packet(
-            [0x55; 12],
-            [0x00, 0x00, 0x02, 0x03],
-            [0x00, 0x00, 0x02, 0x04],
-            1,
-            &req.cdr_payload,
-        );
-        server.send_to(&reply, peer).unwrap();
-    });
 
     workspace.write(
         "bundle/talker.recs.xml",
@@ -476,6 +463,28 @@ fn cli_deploy_enforces_confirmation_max_risk_anti_bypass_and_audit_receipt() {
     );
 
     // 3. Succeeds with --max-risk 8, waiver, live --dds-exchange-payload, and --audit-output
+    // Start the existing two-second receive budget only for the approved
+    // exchange. Earlier CLI denial checks must not consume its wait time.
+    server.set_nonblocking(true).unwrap();
+    assert_eq!(
+        server.peek_from(&mut [0; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a rejected deployment must not send a datagram"
+    );
+    server.set_nonblocking(false).unwrap();
+    let srv_thread = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let (n, peer) = server.recv_from(&mut buf).unwrap();
+        let req = validate_rtps_packet(&buf[..n], 4096).unwrap();
+        let reply = build_rtps_data_packet(
+            [0x55; 12],
+            [0x00, 0x00, 0x02, 0x03],
+            [0x00, 0x00, 0x02, 0x04],
+            1,
+            &req.cdr_payload,
+        );
+        server.send_to(&reply, peer).unwrap();
+    });
     let out_ok = Command::new(deployer)
         .arg("deploy")
         .arg(&dep_path)
@@ -515,4 +524,64 @@ fn cli_deploy_enforces_confirmation_max_risk_anti_bypass_and_audit_receipt() {
     assert!(audit_raw.contains("\"unassessed_count\": 0"), "{audit_raw}");
     assert!(audit_raw.contains("\"raw_uwvm_warning_absent\": true"), "{audit_raw}");
     assert!(audit_raw.contains("\"anti_bypass_verified\": true"), "{audit_raw}");
+    assert!(audit_raw.contains("\"schema\": \"wros-deploy/2\""));
+    assert!(audit_raw.contains("\"deployer_attestation_enforced\": false"));
+    let first = audit_raw.lines().find(|line| line.contains("\"attempt_id\"")).unwrap();
+    let rejected = Command::new(deployer)
+        .arg("deploy").arg(&dep_path).arg("--audit-output").arg(&audit_path)
+        .arg("--policy-root").arg(&pol_root).arg("--runtime").arg(&mock_rt)
+        .args(["--yes", "--max-risk", "3", "--allow-unsigned"])
+        .arg(format!("talker={wasm_sha}")).output().unwrap();
+    assert!(!rejected.status.success());
+    let failed = fs::read_to_string(&audit_path).unwrap();
+    assert!(failed.contains("\"status\": \"FAIL\"") && failed.contains("RISK GATE BLOCKED"), "{failed}");
+    assert!(!failed.contains(first) && !failed.contains("\"PASS\""));
+    let invalid = Command::new(deployer)
+        .arg("deploy").arg(&dep_path).arg("--audit-output").arg(&audit_path)
+        .arg("--invalid-parameter").output().unwrap();
+    assert!(!invalid.status.success());
+    let parsing = fs::read_to_string(&audit_path).unwrap();
+    assert!(parsing.contains("\"stage\": \"arguments\"") && parsing.contains("\"status\": \"FAIL\""));
+    assert_ne!(parsing,failed);
+
+    // A changed rights file fails the offline lock before approval can run.
+    let command = || {
+        let mut cmd = Command::new(deployer);
+        cmd.arg("deploy").arg(&dep_path)
+           .arg("--policy-root").arg(&pol_root)
+           .arg("--runtime").arg(&mock_rt)
+           .args(["--max-risk","8","--allow-unsigned"])
+           .arg(format!("talker={wasm_sha}"));
+        cmd
+    };
+    let preview = command().arg("--print-approval").output().unwrap();
+    assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    let pin = stdout.lines().find_map(|s| s.strip_prefix("APPROVAL ")).unwrap();
+    let rights = dep_path.with_file_name("talker.recs.xml");
+    let reduced = fs::read_to_string(&rights).unwrap().replace("access=\"allow\"", "access=\"deny\"");
+    fs::remove_file(&rights).unwrap();
+    workspace.write("bundle/talker.recs.xml", reduced.as_bytes(), 0o444);
+    let stale = command().args(["--confirm-manifest", pin])
+        .arg("--audit-output").arg(&audit_path).output().unwrap();
+    assert!(!stale.status.success());
+    let reason = fs::read_to_string(&audit_path).unwrap();
+    assert!(reason.contains("E_BUNDLE_INCOMPLETE") && reason.contains("\"stage\": \"preflight\""), "{reason}");
+
+    // Restore the locked bundle and change only the external signing policy.
+    // Its new digest must invalidate the original approval independently.
+    fs::remove_file(&rights).unwrap();
+    workspace.write("bundle/talker.recs.xml", &recs, 0o444);
+    fs::remove_file(pol_root.join("talker.pol")).unwrap();
+    workspace.write("trust/talker.pol", b"{ }", 0o444);
+    let drift = command().args(["--confirm-manifest", pin])
+        .arg("--audit-output").arg(&audit_path).output().unwrap();
+    assert!(!drift.status.success());
+    let reason = fs::read_to_string(&audit_path).unwrap();
+    assert!(reason.contains("confirmation mismatch") && reason.contains("\"stage\": \"approval\""), "{reason}");
+
+    let other = workspace.write("keep.json", b"unrelated file", 0o600);
+    let reject = command().arg("--yes").arg("--audit-output").arg(&other).output().unwrap();
+    assert!(!reject.status.success());
+    assert_eq!(fs::read(&other).unwrap(), b"unrelated file");
 }

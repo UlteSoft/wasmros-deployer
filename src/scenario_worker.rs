@@ -127,6 +127,8 @@ impl Launch<'_> {
                 let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
                 if libc::mount(c"wros-dds".as_ptr(), c"/tmp".as_ptr(), c"tmpfs".as_ptr(), flags,
                     c"size=8388608,nr_inodes=1024,mode=0755".as_ptr().cast()) != 0 { return Err(fail()); }
+                // The mount plan resolves targets relative to the new root.
+                if libc::chdir(c"/tmp".as_ptr()) != 0 { return Err(fail()); }
                 root.mount(errors.as_raw_fd())?;
                 stage(b"credentials ");
                 for directory in [c"/tmp/run/wros/dds/app", c"/tmp/run/wros/dds/app/enclaves",

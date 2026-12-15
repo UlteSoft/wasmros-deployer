@@ -25,7 +25,7 @@ fn staged(path: &Path) -> Result<CString> {
     if relative.as_os_str().is_empty() || !relative.components().all(|p| matches!(p, Component::Normal(_))) {
         return Err("invalid path in the VM filesystem".into());
     }
-    cpath(&Path::new("/tmp").join(relative))
+    cpath(relative)
 }
 
 fn pin(path: &Path) -> Result<File> {
@@ -153,6 +153,54 @@ pub(crate) struct Root {
     directories: Vec<CString>,
 }
 
+/// A fresh root for one generation. The private parent stays 0700, so only
+/// the supervisor can reach the backing tree outside the child's mount namespace.
+/// No mount is visible here after fork. Removal cannot traverse a guest bind.
+pub(crate) struct DiskRoot {
+    path: PathBuf,
+    pub(crate) target: CString,
+}
+
+impl DiskRoot {
+    pub(crate) fn check_parent(scratch: &Path) -> Result<std::path::PathBuf> {
+        let parent = protected_path(scratch, true)?;
+        let info = fs::metadata(&parent).map_err(|e| e.to_string())?;
+        if info.mode() & 0o7777 != 0o700 || info.uid() != unsafe { libc::geteuid() }
+            || parent.starts_with("/tmp") || parent.starts_with("/dev/shm")
+        {
+            return Err("supervised VM needs a private disk scratch directory".into());
+        }
+        let mut fsinfo: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(cpath(&parent)?.as_ptr(), &mut fsinfo) } != 0
+            || matches!(fsinfo.f_type as u32, 0x01021994 | 0x858458f6)
+        {
+            return Err("VM disk root cannot use tmpfs or ramfs".into());
+        }
+        Ok(parent)
+    }
+
+    pub(crate) fn create(scratch: &Path) -> Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let parent = Self::check_parent(scratch)?;
+        let mut nonce = [0u8; 16];
+        if unsafe { libc::getrandom(nonce.as_mut_ptr().cast(), nonce.len(), 0) } != nonce.len() as isize {
+            return Err("unable to allocate a private VM root".into());
+        }
+        let path = parent.join(format!("vm-{:032x}", u128::from_ne_bytes(nonce)));
+        let target = cpath(&path)?;
+        fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| e.to_string())?;
+        let root = Self { path, target };
+        fs::set_permissions(&root.path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        Ok(root)
+    }
+}
+
+impl Drop for DiskRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod detached_tests {
     use super::*;
@@ -203,6 +251,7 @@ impl Root {
         Ok(root)
     }
     pub(crate) fn prepare(libraries: &Libraries, argv: &[String], identity: (u32, u32)) -> Result<Self> {
+        let images = Path::new("/wros-images");
         let mut mounts = libraries.0.clone();
         for (index, args) in argv.windows(4).enumerate().filter(|(_, args)| args[0] == "--secure" && matches!(args[1].as_str(), "module" | "named-module")) {
             let policy = protected_path(Path::new(&args[3]), false)?;
@@ -254,14 +303,15 @@ impl Root {
                         continue;
                     }
                 }
-                if Path::new(crate::supervisor::IMAGE_PATH).starts_with(path) || path.starts_with("/proc") || path.starts_with("/dev")
+                if images.starts_with(path) || path.starts_with(images)
+                    || path.starts_with("/proc") || path.starts_with("/dev")
                     || mounts.keys().any(|other| path.starts_with(other) || other.starts_with(path)) {
                     return Err(format!("WSEA input collides with another VM mount: {path:?}"));
                 }
                 mounts.insert(path.clone(), Mount::new(file, path, flags)?);
             }
         }
-        Self::from_mounts(mounts, &[])
+        Self::from_mounts(mounts, &["/wros-images"])
     }
 
     /// The worker receives only image-owned ROS libraries and the fixed ament
@@ -278,11 +328,11 @@ impl Root {
             }
             mounts.insert(path.clone(), Mount::new(pin(&path)?, &path, READ_ONLY)?);
         }
-        Self::from_mounts(mounts, &["/run/wros/dds/app/enclaves/wros/application"])
+        Self::from_mounts(mounts, &["/tmp", "/run/wros/dds/app/enclaves/wros/application"])
     }
 
     fn from_mounts(mounts: BTreeMap<PathBuf, Mount>, extra: &[&str]) -> Result<Self> {
-        let mut directories = BTreeSet::from([PathBuf::from("/proc"), PathBuf::from("/tmp")]);
+        let mut directories = BTreeSet::from([PathBuf::from("/proc")]);
         for (path, mount) in &mounts {
             if mount.directory { directories.insert(path.clone()); }
             for ancestor in path.ancestors().skip(1).take_while(|a| *a != Path::new("/")) {
@@ -315,7 +365,7 @@ impl Root {
 
     // Called after fork in an already private mount namespace. All paths and
     // descriptor references live in the precomputed plan. The root is a fresh
-    // tmpfs and no library symlink is followed when creating the mountpoints.
+    // private directory and no library symlink is followed when creating the mountpoints.
     pub(crate) unsafe fn mount(&self, errors: libc::c_int) -> io::Result<()> {
         let fail = |stage: &[u8], path: &std::ffi::CStr| {
             let error = io::Error::last_os_error();
@@ -342,7 +392,7 @@ impl Root {
                 return Err(fail(b"set mount flags ", &mount.target));
             }
         }
-        if libc::mount(c"proc".as_ptr(), c"/tmp/proc".as_ptr(), c"proc".as_ptr(),
+        if libc::mount(c"proc".as_ptr(), c"proc".as_ptr(), c"proc".as_ptr(),
                 DATA, c"hidepid=2,subset=pid".as_ptr().cast()) != 0 {
             return Err(fail(b"mount ", c"private procfs"));
         }

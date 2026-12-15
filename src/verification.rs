@@ -9,11 +9,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use crate::manifest::libraries::MAX_IMAGE_BYTES as MAX_MODULE;
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Check the operator-supplied roots and the binary before executing any code.
 /// Paths of submitted modules are never accepted as the verifier or policy store.
@@ -549,90 +546,65 @@ fn named_receipt(record: &[u8], id: &str) -> bool {
     record.strip_prefix(id.as_bytes()).is_some_and(|rest| rest.starts_with(br#"","version":"#))
 }
 
-fn read_verifier_pipe(pipe: impl Read + AsRawFd, description: &str) -> Result<Vec<u8>> {
-    // A descendant may retain a pipe after the trusted verifier has exited.
-    let fd = pipe.as_raw_fd();
+// Drain both pipes while the process is alive. Waiting for exit first can
+// deadlock on a full pipe. A descendant holding the writer must not stall us.
+fn drain_pipe(
+    pipe: &mut Option<impl Read + AsRawFd>,
+    data: &mut Vec<u8>,
+    description: &str,
+    exited: bool,
+) -> Result<()> {
+    let Some(stream) = pipe else { return Ok(()) };
+    let fd = stream.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(format!("could not bound {description}"));
     }
-    let mut output = Vec::with_capacity(4097);
-    pipe.take(4097).read_to_end(&mut output).map_err(|e| e.to_string())?;
-    if output.len() > 4096 { return Err(format!("{description} exceeds limit")); }
-    Ok(output)
+    match stream.take((4097 - data.len()) as u64).read_to_end(data) {
+        Ok(_) if data.len() > 4096 => Err(format!("{description} exceeds limit")),
+        Ok(_) => { *pipe = None; Ok(()) }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !exited => Ok(()),
+        Err(e) => Err(format!("incomplete {description}: {e}")),
+    }
 }
 
-pub(crate) fn wait_child_bounded(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<ExitStatus> {
-    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-        return Ok(status);
-    }
-    let deadline = Instant::now() + timeout;
-    #[cfg(target_os = "linux")]
-    let pidfd = {
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
-        if raw >= 0 {
-            Some(unsafe { File::from_raw_fd(raw as i32) })
-        } else {
-            None
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let pidfd: Option<File> = None;
-
-    if let Some(pidfd_file) = pidfd {
+pub(crate) fn wait_child(child: &mut std::process::Child) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let result = (|| {
+        let mut receipt = Vec::new();
+        let mut diagnostic = Vec::new();
+        #[cfg(target_os = "linux")]
+        let pidfd = {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
+            (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as i32) })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pidfd: Option<File> = None;
         loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                return Ok(status);
+            if crate::supervisor::stopping() { return Err("cancelled".into()); }
+            let status = child.try_wait().map_err(|e| e.to_string())?;
+            drain_pipe(&mut child.stdout, &mut receipt, "named WSEA receipt", status.is_some())?;
+            drain_pipe(&mut child.stderr, &mut diagnostic, "verifier diagnostic", status.is_some())?;
+            if let Some(status) = status {
+                return Ok((status, receipt, diagnostic));
             }
-            let now = Instant::now();
-            if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out".into());
-            }
-            let rem_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
-            let mut pfd = libc::pollfd {
-                fd: pidfd_file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
-            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                return Ok(status);
-            }
-            if rc < 0 {
-                break;
+            // Periodic wakeups observe operator cancellation, never expire a run.
+            let mut poll = [
+                pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                child.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                child.stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            ].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            let interval = if pidfd.is_some() { 50 } else { 1 };
+            if unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as _, interval) } < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted { return Err(err.to_string()); }
             }
         }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-
-    let mut backoff = Duration::from_micros(100);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("timed out".into());
-                }
-                thread::sleep(backoff.min(deadline - now));
-                backoff = (backoff * 2).min(Duration::from_millis(1));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("interrupted: {e}"));
-            }
-        }
-    }
+    result
 }
 
 fn verify_with_receipt(
@@ -651,20 +623,16 @@ fn verify_with_receipt(
         cmd.get_args().collect::<Vec<_>>()
     ); }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let status = wait_child_bounded(&mut child, VERIFY_TIMEOUT)
+    let (status, receipt, reason) = wait_child(&mut child)
         .map_err(|e| format!("verifier {e}"))?;
     if status.success() {
         if let Some(id) = expected_id {
-            let pipe = child.stdout.take().ok_or("missing named WSEA receipt")?;
-            let receipt = read_verifier_pipe(pipe, "named WSEA receipt")?;
             if !named_receipt(&receipt, id) {
                 return Err(format!("verified WSEA identity does not match declared module-id {id:?}"));
             }
         }
         Ok(Signature::Verified)
     } else {
-        let pipe = child.stderr.take().ok_or("missing verifier diagnostic")?;
-        let reason = read_verifier_pipe(pipe, "verifier diagnostic")?;
         if audit {
             eprintln!("Verifier rejection: {:?}", String::from_utf8_lossy(&reason));
         }
@@ -676,6 +644,22 @@ fn verify_with_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verifier_drains_both_pipes_and_reaps_excess_output() {
+        let spawn = |script: &str| {
+            Command::new("/bin/sh").args(["-c", script])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        };
+        let mut child = spawn("printf receipt; printf diagnostic >&2");
+        let (status, receipt, diagnostic) = wait_child(&mut child).unwrap();
+        assert!(status.success());
+        assert_eq!(receipt, b"receipt");
+        assert_eq!(diagnostic, b"diagnostic");
+        let mut child = spawn("while :; do printf '0123456789abcdef' >&2; done");
+        assert!(wait_child(&mut child).unwrap_err().contains("diagnostic exceeds limit"));
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
     #[test]
     fn detached_attachments_are_selected_only_from_protected_scoped_policy() {
         use std::os::unix::fs::PermissionsExt;

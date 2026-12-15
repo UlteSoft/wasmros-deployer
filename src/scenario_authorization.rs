@@ -678,7 +678,7 @@ mod tests {
         }
         let xml = format!("<deployment id=\"scenario\"><vm id=\"app\" module=\"main.wasm\" sha256=\"{}\" policy=\"p\" memory-bytes=\"134217728\" pids=\"8\"/></deployment>", "a".repeat(64));
         let process = wros_deployer::manifest::deployment(&xml).unwrap().processes.remove(0);
-        let mut launch = wros_deployer::supervisor::Launch { process, module: image(None, ""), libraries: vec![], arguments: vec![], drivers: vec![] };
+        let mut launch = wros_deployer::supervisor::Launch { process, module: image(None, ""), libraries: vec![], arguments: vec![], drivers: vec![], private_workspace: false, attestation: None };
         let mut rights = BTreeMap::from([("hide/abi".into(), true), ("hide/permission.report".into(), true)]);
         assert!(require_non_ros(&launch, &rights).is_ok());
         rights.insert("driver/foo/buffer.read".into(), true);

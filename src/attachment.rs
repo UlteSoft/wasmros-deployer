@@ -186,6 +186,10 @@ pub struct Limits {
     pub request_ns: u64,
     pub session_until_ns: u64,
 }
+/// Largest positive timestamp in the existing signed nanosecond wire domain.
+/// Never add this value to the current time or convert it to a relative timer.
+pub const NO_DEADLINE_NS: u64 = i64::MAX as u64;
+
 impl Limits {
     fn check(&self) -> Result<()> {
         if self.request_bytes == 0
@@ -437,31 +441,49 @@ pub fn deliver(
     remote: &Peer,
     timeout: Duration,
 ) -> Result<()> {
-    deliver_inner(courier, endpoint, record, local, remote, timeout, false)
+    if timeout.is_zero() {
+        return Err("invalid bootstrap deadline".into());
+    }
+    let until = Instant::now().checked_add(timeout).ok_or("bootstrap deadline overflow")?;
+    deliver_until(courier, endpoint, record, local, remote, Some(until), || false)
 }
 
-/// The simulation profile additionally requires the admitted provider to
-/// acknowledge validation of its sealed bootstrap over the same private socket.
+/// Production waits for READY, peer death or supervisor cancellation.
+/// Tests and callers may independently supply a finite deadline.
+pub(crate) fn deliver_until(
+    courier: &File,
+    endpoint: Endpoint,
+    record: File,
+    local: &Peer,
+    remote: &Peer,
+    until: Option<Instant>,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    deliver_inner(courier, endpoint, record, local, remote, until, cancelled, false)
+}
+
+/// Simulation requires the provider to acknowledge the sealed bootstrap.
 #[cfg(feature = "scenario-isolated")]
 pub(crate) fn deliver_confirmed(
     courier: &File, endpoint: Endpoint, record: File, local: &Peer, remote: &Peer, timeout: Duration,
 ) -> Result<()> {
-    deliver_inner(courier, endpoint, record, local, remote, timeout, true)
+    if timeout.is_zero() || timeout > Duration::from_secs(5) {
+        return Err("invalid bootstrap deadline".into());
+    }
+    let until = Instant::now().checked_add(timeout).ok_or("bootstrap deadline overflow")?;
+    deliver_inner(courier, endpoint, record, local, remote, Some(until), crate::supervisor::stopping, true)
 }
 
 fn deliver_inner(
     courier: &File, endpoint: Endpoint, record: File, local: &Peer, remote: &Peer,
-    timeout: Duration, confirmed: bool,
+    until: Option<Instant>, cancelled: impl Fn() -> bool, confirmed: bool,
 ) -> Result<()> {
-    if timeout.is_zero() || timeout > Duration::from_secs(5) {
-        return Err("invalid bootstrap deadline".into());
-    }
-    #[cfg(not(feature = "scenario-isolated"))]
-    if confirmed { return Err("confirmed bootstrap is unavailable".into()); }
-    let until = Instant::now() + timeout;
     let mut ready = false;
     let mut delivered = false;
-    while Instant::now() < until {
+    while until.is_none_or(|end| Instant::now() < end) {
+        if cancelled() {
+            return Err("bootstrap cancelled".into());
+        }
         if !local.live() || !remote.live() {
             return Err("bootstrap peer exited".into());
         }
