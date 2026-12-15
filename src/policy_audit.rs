@@ -271,6 +271,15 @@ pub fn operation_risk(name: &str) -> Risk {
 
 pub fn permission_risk(name: &str) -> Risk {
     match Permission::from_key(name) {
+        Some(Permission::StartupGrant("private-workspace")) => Risk::Scored(
+            6, "per-generation writable disk inside the VM private root; requires separately managed disk capacity",
+        ),
+        Some(Permission::StartupGrant("stdout.write" | "stderr.write")) => Risk::Scored(
+            5, "guest output to a reviewed standard stream may disclose application data",
+        ),
+        Some(Permission::StartupInterface(_) | Permission::StartupGrant(_)) => Risk::Scored(
+            3, "WASIp1 startup uses independently reviewed interfaces and grants with no inherited environment",
+        ),
         Some(Permission::ClockInterface(_) | Permission::ClockGrant(_)) => Risk::Scored(
             0,
             "read-only WASIp1 clock or resolution; interface and source grant are independent",

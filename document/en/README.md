@@ -208,7 +208,7 @@ For the disposable 4 GiB QEMU supervisor test, choose the SDK application's gues
 
 Each VM can select its execution engine with the XML attribute `engine="aot"` (default) or `engine="interpreter"`. The review prints the selected engine, and the launch record contains the full VM option. Both engines use the same reviewed import and resource permissions. Measure startup time and memory inside the intended device cgroup. The QEMU test accepts the same selection with `--sdk-engine`.
 
-A VM with the AOT engine can set `aot-policy="fast-compile"` to favor cold startup, or select `default`, `balanced` or `max`. Review prints the choice, and execution includes the full `--runtime-llvm-jit-policy` argument. Measure cold start and steady-state performance with the actual application and CPU budget.
+A VM with the AOT engine can set `aot-policy="fast-compile"` to favor cold startup, or select `default`, `balanced` or `max`. Review prints the choice, and execution includes the full `--wasm-policy-global runtime.llvm.policy` argument. Measure cold start and steady-state performance with the actual application and CPU budget.
 
 The full-kernel test checks three permission outcomes. The SDK guest runs with the ABI inquiry granted. With an explicit denial, a dedicated Wasm probe checks the numeric return value 13. Omitting the import from the recommendation causes the VM to reject the SDK guest before entry.
 

@@ -10,7 +10,7 @@ recovery-preflight = ["dep:wasmparser"]
 
 [dependencies]
 roxmltree = "=0.20.0"
-wasmparser = { version = "=0.263.0", optional = true, default-features = false, features = ["features", "validate", "prefer-btree-collections"] }
+wasmparser = { version = "=0.263.0", optional = true, default-features = false, features = ["features", "validate", "simd", "prefer-btree-collections"] }
 sha2 = "=0.10.9"
 libc = "=0.2.191"
 

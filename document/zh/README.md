@@ -196,7 +196,7 @@ wros-deployer resume /protected/bundles/cell/deployment.xml \
 
 每个 VM 可通过 XML 属性 `engine="aot"`（默认）或 `engine="interpreter"` 选择执行引擎。审阅界面显示所选引擎，启动记录保留完整 VM 参数。两种引擎遵守相同的导入权限和资源配额。应在目标设备的 cgroup 中实测启动耗时和内存。QEMU 测试通过 `--sdk-engine` 指定同一选项。
 
-使用 AOT 引擎的 VM 可在其 XML 元素上设置 `aot-policy="fast-compile"` 以优先缩短冷启动时间，也可选择 `default`、`balanced` 或 `max`。审阅时显示选择，启动记录给出完整的 `--runtime-llvm-jit-policy` 参数。应使用实际应用和 CPU 配额分别测量冷启动与稳定运行性能。
+使用 AOT 引擎的 VM 可在其 XML 元素上设置 `aot-policy="fast-compile"` 以优先缩短冷启动时间，也可选择 `default`、`balanced` 或 `max`。审阅时显示选择，启动记录给出完整的 `--wasm-policy-global runtime.llvm.policy` 参数。应使用实际应用和 CPU 配额分别测量冷启动与稳定运行性能。
 
 全内核测试区分三种权限结果。开放 ABI 查询时运行 SDK 应用，显式拒绝时由专用 Wasm 程序核实调用返回 13，省略该接口时核实 VM 在应用入口执行前拒绝链接。
 

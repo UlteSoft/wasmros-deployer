@@ -56,7 +56,7 @@ pub fn prepare(
         total += size;
         // Retain above stdio so redirection during exec cannot replace a pinned image.
         prepared.images.push(if executing { verification::FrozenFile(supervisor::retained(image.0)?) } else { image });
-        let path = if executing { libraries::image_path(index) } else { root.join(&lib.module).display().to_string() };
+        let path = if executing { supervisor::image_path(vm, Some(index)) } else { root.join(&lib.module).display().to_string() };
         if signed {
             prepared.argv.extend(["--secure".into(), "named-module".into(), path.clone(),
                 secondary.display().to_string(), lib.module_id.clone()]);

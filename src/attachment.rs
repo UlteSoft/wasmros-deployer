@@ -182,6 +182,10 @@ pub struct Limits {
     pub request_ns: u64,
     pub session_until_ns: u64,
 }
+/// Largest positive timestamp in the existing signed nanosecond wire domain.
+/// Never add this value to the current time or convert it to a relative timer.
+pub const NO_DEADLINE_NS: u64 = i64::MAX as u64;
+
 impl Limits {
     fn check(&self) -> Result<()> {
         if self.request_bytes == 0
@@ -433,12 +437,29 @@ pub fn deliver(
     remote: &Peer,
     timeout: Duration,
 ) -> Result<()> {
-    if timeout.is_zero() || timeout > Duration::from_secs(5) {
+    if timeout.is_zero() {
         return Err("invalid bootstrap deadline".into());
     }
-    let until = Instant::now() + timeout;
+    let until = Instant::now().checked_add(timeout).ok_or("bootstrap deadline overflow")?;
+    deliver_until(courier, endpoint, record, local, remote, Some(until), || false)
+}
+
+/// Production waits for READY, peer death or supervisor cancellation.
+/// Tests and callers may independently supply a finite deadline.
+pub(crate) fn deliver_until(
+    courier: &File,
+    endpoint: Endpoint,
+    record: File,
+    local: &Peer,
+    remote: &Peer,
+    until: Option<Instant>,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     let mut ready = false;
-    while Instant::now() < until {
+    while until.is_none_or(|end| Instant::now() < end) {
+        if cancelled() {
+            return Err("bootstrap cancelled".into());
+        }
         if !local.live() || !remote.live() {
             return Err("bootstrap peer exited".into());
         }

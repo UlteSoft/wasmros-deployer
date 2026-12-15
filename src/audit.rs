@@ -1,22 +1,23 @@
-//! Bounded runtime audit delivery. A slow log consumer must never block process
-//! termination or keep a failed generation alive. Saturation stops deployment;
-//! final output that cannot drain is reported as an unsuccessful invocation.
+//! Bounded runtime audit queue. Keep supervising children even if the log
+//! consumer stalls. After shutdown, delivery ends on completion, failure
+//! or explicit cancellation, never on elapsed wall time.
 use crate::manifest::Result;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{sync_channel, SyncSender},
+    mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
     Arc,
 };
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct Events {
     sender: Option<SyncSender<String>>,
     failed: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: JoinHandle<()>,
+    drained: Receiver<()>,
 }
 impl Events {
     pub fn new() -> Result<Self> {
@@ -24,7 +25,11 @@ impl Events {
         if fd < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let mut output = unsafe { File::from_raw_fd(fd) };
+        Self::with_output(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn with_output(mut output: impl Write + Send + 'static) -> Result<Self> {
+        let (done, drained) = sync_channel(1);
         let (sender, receiver) = sync_channel::<String>(32);
         let failed = Arc::new(AtomicBool::new(false));
         let failure = Arc::clone(&failed);
@@ -37,12 +42,14 @@ impl Events {
                         break;
                     }
                 }
+                let _ = done.send(());
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             sender: Some(sender),
             failed,
-            worker: Some(worker),
+            worker,
+            drained,
         })
     }
     pub fn send(&self, mut message: String) {
@@ -62,19 +69,85 @@ impl Events {
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_when(crate::supervisor::stopping)
+    }
+
+    fn finish_when(mut self, cancelled: impl Fn() -> bool) -> Result<()> {
         self.sender.take();
-        let end = Instant::now() + Duration::from_millis(500);
-        while self.worker.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
+        loop {
+            // The wake interval only observes cancellation and a saturated queue.
+            // A busy scheduler or slow durable medium cannot invalidate a receipt.
+            match self.drained.recv_timeout(Duration::from_millis(20)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if self.failed() || cancelled() => {
+                    return Err("runtime audit delivery interrupted; VM shutdown has completed".into());
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
         }
-        let worker = self.worker.take().unwrap();
-        if !worker.is_finished() {
-            return Err("runtime audit sink did not drain; VM shutdown has completed".into());
-        }
-        if worker.join().is_err() || self.failed() {
+        if self.worker.join().is_err() || self.failed.load(Ordering::Acquire) {
             return Err("runtime audit delivery failed; VM shutdown has completed".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Held(Receiver<()>, SyncSender<Vec<u8>>);
+
+    impl Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.recv().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            self.1.send(bytes.to_vec()).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn delayed_delivery_has_no_wall_limit() {
+        let (release, waiting) = sync_channel(1);
+        let (writer, read) = sync_channel(1);
+        let events = Events::with_output(Held(waiting, writer)).unwrap();
+        events.send("complete".into());
+        let (result, observed) = sync_channel(1);
+        let handle = std::thread::spawn(move || result.send(events.finish_when(|| false)).unwrap());
+        assert_eq!(observed.recv_timeout(Duration::from_millis(750)), Err(RecvTimeoutError::Timeout));
+        release.send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(read.recv().unwrap(), b"complete\n");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_stop_cancels_a_blocked_sink() {
+        let (_hold, waiting) = sync_channel(1);
+        let (writer, _read) = sync_channel(1);
+        let events = Events::with_output(Held(waiting, writer)).unwrap();
+        events.send("blocked".into());
+        assert!(events.finish_when(|| true).unwrap_err().contains("interrupted"));
+    }
+
+    #[test]
+    fn sink_errors_and_queue_saturation_cannot_pass() {
+        for flood in [false, true] {
+            let (release, waiting) = sync_channel(1);
+            let (writer, _read) = sync_channel(1);
+            let events = Events::with_output(Held(waiting, writer)).unwrap();
+            for _ in 0..if flood { 64 } else { 1 } {
+                events.send("message".into());
+            }
+            if !flood {
+                drop(release);
+            }
+            assert!(events.finish_when(|| false).is_err());
+        }
     }
 }

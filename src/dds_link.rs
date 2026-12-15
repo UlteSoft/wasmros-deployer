@@ -411,7 +411,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn exchange_over_link(
     link: &DdsLink,
     cdr_request: &[u8],
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
 ) -> Result<DdsExchangeReceipt> {
     if !matches!(link.transport, DdsTransport::UdpLoopback | DdsTransport::UdpUnicast) {
         return Err(format!(
@@ -471,19 +471,21 @@ pub fn exchange_over_link(
     }
 
     let mut buf = vec![0u8; link.max_datagram_bytes as usize + 1];
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.into().map(|duration| {
+        Instant::now().checked_add(duration).ok_or("DDS duration overflow")
+    }).transpose()?;
     let rx_len = loop {
         let now = Instant::now();
-        if now >= deadline {
+        if crate::supervisor::stopping() { return Err("DDS exchange cancelled".into()); }
+        if deadline.is_some_and(|end| now >= end) {
             return Err(format!(
                 "timed out waiting for external DDS peer {} on domain {}",
                 link.peer, link.domain_id
             ));
         }
-        let rem_ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .clamp(1, 50) as i32;
+        let rem_ms = deadline.map_or(50, |end| {
+            end.saturating_duration_since(now).as_millis().clamp(1, 50) as i32
+        });
         let mut pfd = libc::pollfd {
             fd: sock.as_raw_fd(),
             events: libc::POLLIN,

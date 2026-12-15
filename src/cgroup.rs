@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn error() -> String {
     std::io::Error::last_os_error().to_string()
@@ -101,6 +101,26 @@ impl Group {
         owner(&group.directory)?;
         Ok(group)
     }
+    /// The attested VM enters a private cgroup namespace rooted at this
+    /// newly created leaf. A service umask of 0077 masks mkdirat's search
+    /// bits. Grant only the assigned group path traversal, never control
+    /// file ownership, directory listing or access to an ancestor.
+    pub(crate) fn prepare_attestation_view(&self, gid: u32) -> Result<()> {
+        if gid == 0 || gid == u32::MAX {
+            return Err("expected an assigned guest GID for cgroup attestation".into());
+        }
+        owner(&self.directory)?;
+        let fd = self.directory.as_raw_fd();
+        if unsafe { libc::fchown(fd, !0, gid) } != 0 || unsafe { libc::fchmod(fd, 0o710) } != 0 {
+            return Err(format!("prepare VM cgroup attestation view: {}", error()));
+        }
+        let meta = self.directory.metadata().map_err(|e| e.to_string())?;
+        if meta.uid() != 0 || meta.gid() != gid || meta.mode() & 0o7777 != 0o710 {
+            return Err("VM cgroup attestation view has unexpected ownership or mode".into());
+        }
+        Ok(())
+    }
+
     pub fn enrollment(&self) -> Result<File> {
         open_at(&self.directory, "cgroup.procs", libc::O_WRONLY)
     }
@@ -150,11 +170,10 @@ impl Group {
         }
     }
     /// A new generation may start only after all descendants of the old one exit.
-    pub fn drain(&self, timeout: Duration) -> Result<()> {
+    pub fn drain(&self) -> Result<()> {
         self.kill()?;
-        let deadline = Instant::now() + timeout;
         while !self.empty()? {
-            if Instant::now() >= deadline {
+            if crate::supervisor::stopping() {
                 return Err("cgroup remains populated; restart forbidden".into());
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -351,7 +370,7 @@ impl Hierarchy {
             parent,
             name: encoded,
         };
-        root.drain(Duration::from_secs(2))?;
+        root.drain()?;
         for (name, _child) in children {
             if unsafe {
                 libc::unlinkat(

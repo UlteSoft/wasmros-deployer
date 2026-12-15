@@ -24,10 +24,16 @@ static SIGNALS: AtomicBool = AtomicBool::new(false);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const STOP_SETTLE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const DRIVER_CLOSE_GRACE: Duration = Duration::from_millis(250);
+// Legacy providers do not pin their VM through RELEASE. Keep the existing
+// fail-stop interval for loss of such a provider, never for a state observer.
+const LEGACY_DRIVER_LOSS_GRACE: Duration = Duration::from_millis(250);
 /// A private read-only copy of the sealed image. VM's normal no-follow loader
 /// accepts this regular path without weakening its symlink rejection policy.
-pub const IMAGE_PATH: &str = "/tmp/wros-admitted.wasm";
+pub const IMAGE_PATH: &str = "/wros-images/wros-admitted.wasm";
+pub fn image_path(_vm: &Process, index: Option<usize>) -> String {
+    index.map(crate::manifest::libraries::image_path).unwrap_or_else(|| IMAGE_PATH.into())
+}
+
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
@@ -84,15 +90,20 @@ pub struct Launch {
     pub module: FrozenFile,
     pub libraries: Vec<FrozenFile>,
     pub arguments: Vec<String>,
+    pub private_workspace: bool,
     pub drivers: Vec<crate::driver::Launch>,
+    /// Owned through reaping. Never pass a bare fd supplied by the manifest.
+    pub attestation: Option<File>,
 }
 struct RunningDriver {
+    observation: Option<std::io::PipeReader>,
     child: Option<Child>,
     pidfd: Option<File>,
     ended: Option<Instant>,
     output: DiagnosticBudget,
 }
 struct Running {
+    disk: Option<crate::workload_fs::DiskRoot>,
     child: Option<Child>,
     pidfd: Option<File>,
     state: Instance,
@@ -105,6 +116,7 @@ struct Running {
     drivers: Vec<RunningDriver>,
 }
 struct Session<'a> {
+    scratch: Option<&'a Path>,
     hierarchy: Hierarchy,
     launches: &'a [Launch],
     slots: Vec<Running>,
@@ -135,6 +147,15 @@ fn nonblocking(fd: i32) -> Result<()> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
+}
+
+// Use the reviewed attachment, never a guest-supplied alias or an unrelated
+// state import in a VM with multiple drivers.
+fn pins_observer(provider: &crate::driver::Launch) -> bool {
+    provider.artifact.attachment.as_ref()
+        .and_then(|attachment| attachment.aimdk)
+        .and_then(|route| route.extra_platform())
+        .is_some_and(|platform| platform.id == "robot_state")
 }
 
 fn finish_driver(
@@ -239,7 +260,7 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
     }
     Ok(())
 }
-fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, launch: &Launch, enrollment: File, extra: &[String], inherited: &[i32]) -> Result<(Child, File)> {
+fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: Option<&crate::workload_fs::DiskRoot>, launch: &Launch, enrollment: File, extra: &[String], inherited: &[i32]) -> Result<(Child, File)> {
     use std::os::unix::fs::FileExt;
     let enrollment = retained(enrollment)?;
     let join = enrollment.as_raw_fd();
@@ -247,12 +268,14 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, launch:
         return Err("incomplete private Wasm image set".into());
     }
     crate::manifest::libraries::image_budget(&launch.module.0, &launch.libraries)?;
-    let mut image_files = vec![(launch.module.0.as_raw_fd(), c"/tmp/tmp/wros-admitted.wasm".to_owned())];
+    let target = disk.ok_or("missing private disk root")?.target.clone();
+    let attest = launch.attestation.is_some();
+    let private_workspace = launch.private_workspace;
+    let staged = |index| std::ffi::CString::new(image_path(&launch.process, index).trim_start_matches('/'))
+        .map_err(|e| e.to_string());
+    let mut image_files = vec![(launch.module.0.as_raw_fd(), staged(None)?)];
     for (index, image) in launch.libraries.iter().enumerate() {
-        // Before chroot the private root is mounted at /tmp; index is supervisor-generated.
-        let name = std::ffi::CString::new(format!("/tmp{}", crate::manifest::libraries::image_path(index)))
-            .map_err(|e| e.to_string())?;
-        image_files.push((image.0.as_raw_fd(), name));
+        image_files.push((image.0.as_raw_fd(), staged(Some(index))?));
     }
     let exe = runtime.as_raw_fd();
     let mut magic = [0; 2];
@@ -330,36 +353,56 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, launch:
             }
             stage(b"reopen mounts ");
             root.repin_mounts()?;
-            stage(b"tmpfs ");
             let mount_flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-            if libc::mount(
-                c"wros-images".as_ptr(),
-                c"/tmp".as_ptr(),
-                c"tmpfs".as_ptr(),
-                mount_flags,
-                c"size=269484032,nr_inodes=1024,mode=0755".as_ptr().cast(),
-            ) != 0
-            {
+            let point = target.as_c_str();
+            let seal_flags = libc::MS_REMOUNT | libc::MS_RDONLY | mount_flags | libc::MS_BIND;
+            stage(b"disk root ");
+            if libc::mount(point.as_ptr(), point.as_ptr(), std::ptr::null(),
+                           libc::MS_BIND, std::ptr::null()) != 0 {
                 return Err(fail());
             }
+            if libc::chdir(point.as_ptr()) != 0 { return Err(fail()); }
             stage(b"mounts ");
             root.mount(errors.as_raw_fd())?;
+            if private_workspace {
+                stage(b"private disk workspace ");
+                let path = c"scratch".as_ptr();
+                if libc::mkdir(path, 0o700) != 0
+                    || libc::chown(path, uid, gid) != 0
+                    || libc::mount(path, path, std::ptr::null(), libc::MS_BIND, std::ptr::null()) != 0
+                    || libc::mount(std::ptr::null(), path, std::ptr::null(),
+                                   libc::MS_BIND | libc::MS_REMOUNT | mount_flags, std::ptr::null()) != 0
+                {
+                    return Err(fail());
+                }
+            }
+            if attest {
+                // CLONE_NEWCGROUP was entered after enrollment. Mount only the
+                // VM's private subtree so attestation can check its actual limits.
+                stage(b"read-only workload cgroup ");
+                if libc::mkdir(c"sys".as_ptr(), 0o755) != 0
+                    || libc::mkdir(c"sys/fs".as_ptr(), 0o755) != 0
+                    || libc::mkdir(c"sys/fs/cgroup".as_ptr(), 0o755) != 0
+                    || libc::mount(c"none".as_ptr(), c"sys/fs/cgroup".as_ptr(), c"cgroup2".as_ptr(),
+                        libc::MS_RDONLY | mount_flags, std::ptr::null()) != 0
+                { return Err(fail()); }
+            }
             stage(b"images ");
             for (image, name) in &image_files {
                 copy_image(*image, name, uid, gid)?;
             }
             if libc::mount(
                 std::ptr::null(),
-                c"/tmp".as_ptr(),
+                point.as_ptr(),
                 std::ptr::null(),
-                libc::MS_REMOUNT | libc::MS_RDONLY | mount_flags,
+                seal_flags,
                 std::ptr::null(),
             ) != 0
             {
                 return Err(fail());
             }
             stage(b"chroot ");
-            if libc::chroot(c"/tmp".as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
+            if libc::chroot(point.as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
                 return Err(fail());
             }
             stage(b"identity ");
@@ -548,22 +591,32 @@ impl Session<'_> {
                 self.launches[index].process.restart_limit,
             )?;
         }
-        self.hierarchy.children[index].drain(Duration::from_secs(2))?;
+        self.hierarchy.children[index].drain()?;
         self.hierarchy.children[index].verify_placement(&self.launches[index].process)?;
         let enrollment = self.hierarchy.children[index].enrollment()?;
         self.check_start()?;
         let launch = &self.launches[index];
+        let parent = self.scratch.ok_or("supervised execution requires private disk scratch")?;
+        self.slots[index].disk = Some(crate::workload_fs::DiskRoot::create(parent)?);
         let mut bootstraps = Vec::with_capacity(launch.drivers.len());
         let mut arguments = Vec::new();
-        let mut inherited = Vec::new();
+        let mut inherited: Vec<_> = launch.attestation.iter().map(AsRawFd::as_raw_fd).collect();
         for (driver, group) in launch.drivers.iter().zip(self.driver_groups[index].clone()) {
             self.check_start()?;
             let group = &self.hierarchy.children[group];
-            group.drain(STOP_SETTLE)?;
-            let ((provider, provider_pidfd), bootstrap) = crate::driver::start(driver, group.enrollment()?)?;
+            group.drain()?;
+            let (observation, signal) = if launch.attestation.is_some() {
+                let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+                if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                (Some(reader), Some(writer))
+            } else { (None, None) };
+            let ((provider, provider_pidfd), bootstrap) = crate::driver::start(driver, group.enrollment()?, signal)?;
             let provider_id = provider.id();
             // Take ownership before any subsequent provider, VM or bootstrap can fail.
             self.slots[index].drivers.push(RunningDriver {
+                observation,
                 child: Some(provider), pidfd: Some(provider_pidfd), ended: None,
                 output: DiagnosticBudget::default(),
             });
@@ -572,13 +625,13 @@ impl Session<'_> {
                 driver.artifact.id, driver.admission.verdict(), provider_id,
             ));
             let (route_args, route_fds) = bootstrap.vm_arguments(driver, &launch.process.id);
-            self.events.send(format!("INFO VM {:?} extra driver CLI {:?}", launch.process.id, route_args));
+            self.events.send(format!("INFO VM {:?} attaching reviewed driver {:?}", launch.process.id, driver.artifact.id));
             arguments.extend(route_args);
             inherited.extend(route_fds);
             bootstraps.push(bootstrap);
         }
         self.check_start()?;
-        let (child, pidfd) = spawn(runtime, self.roots[index].clone(), launch, enrollment, &arguments, &inherited)?;
+        let (child, pidfd) = spawn(runtime, self.roots[index].clone(), self.slots[index].disk.as_ref(), launch, enrollment, &arguments, &inherited)?;
         let child_id = child.id();
         self.slots[index].child = Some(child);
         self.slots[index].pidfd = Some(pidfd);
@@ -721,9 +774,34 @@ pub fn run_reserved(
     cgroup: &Path,
     deployment: &str,
     launches: &[Launch],
-    mut journal: Option<&mut crate::state::Journal>,
+    journal: Option<&mut crate::state::Journal>,
     identities: &crate::ownership::Reservations,
 ) -> Result<()> {
+    run_reserved_in(runtime, cgroup, deployment, launches, journal, identities, None)
+}
+
+/// Keep disk roots inside the same protected scratch used for admission.
+pub fn run_reserved_in(
+    runtime: &Path,
+    cgroup: &Path,
+    deployment: &str,
+    launches: &[Launch],
+    journal: Option<&mut crate::state::Journal>,
+    identities: &crate::ownership::Reservations,
+    scratch: Option<&Path>,
+) -> Result<()> {
+    let pinned = retained(File::open(runtime).map_err(|e|e.to_string())?)?;
+    run_pinned(pinned,cgroup,deployment,launches,journal,identities,scratch)
+}
+
+pub(crate) fn run_pinned(
+    runtime: File, cgroup: &Path, deployment: &str, launches: &[Launch],
+    mut journal: Option<&mut crate::state::Journal>,
+    identities: &crate::ownership::Reservations, scratch: Option<&Path>,
+) -> Result<()> {
+    let fallback = std::env::temp_dir();
+    let private = crate::workload_fs::DiskRoot::check_parent(scratch.unwrap_or(&fallback))?;
+    let scratch = Some(private.as_path());
     identities.check_ids(cgroup, deployment, self::identities(launches)?)?;
     if launches.iter().any(|l| !l.drivers.is_empty())
         && (journal.is_some() || launches.iter().any(|l| l.process.boot_start || l.process.crash_restart))
@@ -740,6 +818,7 @@ pub fn run_reserved(
         deployment,
         launches,
         &events,
+        scratch,
         journal.as_deref_mut(),
     );
     let logged = events.finish();
@@ -752,18 +831,18 @@ pub fn run_reserved(
     result
 }
 fn supervise(
-    runtime: &Path,
+    runtime: File,
     cgroup: &Path,
     deployment: &str,
     launches: &[Launch],
     events: &Events,
+    scratch: Option<&Path>,
     journal: Option<&mut crate::state::Journal>,
 ) -> Result<()> {
-    let runtime = retained(File::open(runtime).map_err(|e| e.to_string())?)?;
     let libraries = crate::workload_fs::Libraries::inspect(&runtime)?;
     let roots = launches.iter().map(|launch| {
         let identity = launch.process.identity.ok_or("missing VM identity")?;
-        crate::workload_fs::Root::prepare(&libraries, &launch.arguments, identity).map(std::sync::Arc::new)
+        crate::workload_fs::Root::prepare(&libraries, &launch.arguments, identity, Path::new("/wros-images")).map(std::sync::Arc::new)
     }).collect::<Result<Vec<_>>>()?;
     let mut workloads = launches.iter().map(|l| Workload::from(&l.process)).collect::<Vec<_>>();
     let mut driver_groups = Vec::with_capacity(launches.len());
@@ -775,6 +854,12 @@ fn supervise(
         driver_groups.push(first..workloads.len());
     }
     let hierarchy = Hierarchy::create_workloads(cgroup, deployment, &workloads)?;
+    for (index, launch) in launches.iter().enumerate() {
+        if launch.attestation.is_some() {
+            let (_, gid) = launch.process.identity.ok_or("missing VM identity")?;
+            hierarchy.children[index].prepare_attestation_view(gid)?;
+        }
+    }
     let slots = launches
         .iter()
         .map(|l| {
@@ -784,6 +869,7 @@ fn supervise(
                 .transpose()?;
             let previous = entry.map_or(0, |e| e.generation);
             Ok(Running {
+                disk: None,
                 child: None,
                 pidfd: None,
                 state: Instance::after_generation(l.process.crash_restart, previous),
@@ -798,6 +884,7 @@ fn supervise(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut session = Session {
+        scratch,
         hierarchy,
         launches,
         slots,
@@ -828,6 +915,9 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
             events.send(
                 "INFO Operator stop completed; no automatic restart in this invocation".into(),
             );
+            if launches.iter().any(|l| l.attestation.is_some()) {
+                return Err("operator cancelled supervised deployment".into());
+            }
             return Ok(());
         }
         if events.failed() {
@@ -855,6 +945,16 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
             if let Some(child) = &mut slot.child {
                 output(child, "VM", &launch.process.id, slot.generation, &mut slot.output, events);
                 if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    // The observer can only complete RELEASE after its pinned VM
+                    // exits. Child::try_wait caches the VM's status. Revisit on
+                    // the next pass so cancellation, output and unrelated VMs
+                    // remain monitored while the driver closes. Do not journal
+                    // a successful generation until its observer has succeeded.
+                    if status.success() && slot.drivers.iter().zip(&launch.drivers)
+                        .any(|(driver, provider)| driver.child.is_some() && pins_observer(provider))
+                    {
+                        continue;
+                    }
                     if let Some(journal) = &mut session.journal {
                         journal.exited(&launch.process.id, status.success())?;
                     }
@@ -870,19 +970,30 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                     ));
                     slot.child = None;
                     slot.pidfd = None;
-                    session.hierarchy.children[i].drain(Duration::from_secs(2))?;
-                    let deadline = Instant::now() + DRIVER_CLOSE_GRACE;
+                    session.hierarchy.children[i].drain()?;
+                    let deadline = Instant::now() + LEGACY_DRIVER_LOSS_GRACE;
                     for ((driver, provider), group) in slot.drivers.iter_mut().zip(&launch.drivers).zip(session.driver_groups[i].clone()) {
                         let id = &provider.artifact.id;
-                        if status.success() {
-                            // The VM can return immediately after sending RELEASE.
+                        if status.success() && driver.child.is_some() {
+                            // A legacy VM can return immediately after sending RELEASE.
                             // Give the provider a bounded window to close and flush diagnostics.
                             finish_driver(driver, id, slot.generation, events, deadline)?;
                         }
-                        session.hierarchy.children[group].drain(Duration::from_secs(2))?;
+                        session.hierarchy.children[group].drain()?;
                         if let Some(provider) = &mut driver.child {
                             let _ = provider.wait().map_err(|e| e.to_string())?;
                             output(provider, "Driver", id, slot.generation, &mut driver.output, events);
+                        }
+                    }
+                    if status.success() {
+                        for (driver, provider) in slot.drivers.iter_mut().zip(&launch.drivers) {
+                            if let Some(mut reader) = driver.observation.take() {
+                                let mut mark = [0; 1];
+                                if reader.read_exact(&mut mark).is_err() || mark != *b"R" {
+                                    return Err(format!("driver {:?} exited without a validated observation", provider.artifact.id));
+                                }
+                                events.send(format!("INFO Driver {:?} delivered a validated observation", provider.artifact.id));
+                            }
                         }
                     }
                     slot.drivers.clear();
@@ -905,15 +1016,19 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                                 launch.process.id, slot.restarts, launch.process.restart_limit
                             ));
                         } else {
+                            if launch.attestation.is_some() {
+                                return Err(format!("supervised VM {:?} generation {} failed: {status}", launch.process.id, slot.generation));
+                            }
                             slot.failed = true;
                         }
                     }
                 }
             }
-            // An adapter can finish its RELEASE just before the VM returns.
-            // A VM that stays live after loss of its provider cannot keep running.
-            if slot.child.is_some() && slot.drivers.iter().filter_map(|d| d.ended)
-                .any(|end| end.elapsed() >= DRIVER_CLOSE_GRACE)
+            // A pinned observer must never exit while its VM is still alive.
+            // Other providers retain their existing fail-stop policy.
+            if slot.child.is_some() && slot.drivers.iter().zip(&launch.drivers)
+                .any(|(driver, provider)| driver.ended.is_some_and(|end|
+                    pins_observer(provider) || end.elapsed() >= LEGACY_DRIVER_LOSS_GRACE))
             {
                 return Err("driver exited while its VM remained active".into());
             }

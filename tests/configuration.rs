@@ -108,19 +108,28 @@ fn native_attachment_requires_distinct_identity_and_read_review() {
     let native = plan.drivers[0].attachment.as_ref().unwrap();
     assert_eq!(native.vm, "body");
     assert_eq!(native.identity, (24002, 24002));
-    assert_eq!(native.request_millis, 2000);
+    assert_eq!(native.request_millis, None);
     assert_eq!((native.request_bytes, native.response_bytes), (32, 32));
     let custom = xml.replace(r#"sandbox="go2""#, r#"sandbox="go2" request-bytes="24" response-bytes="4096""#);
     let selection = deployment(&custom).unwrap();
     let selected = selection.drivers[0].attachment.as_ref().unwrap();
     assert_eq!((selected.request_bytes, selected.response_bytes), (24, 4096));
+    assert_eq!(selected.request_millis, None);
+    assert_eq!(selected.request_ns(), i64::MAX as u64);
+    assert_eq!(selected.request_budget(), "unlimited");
+    for ms in [1, 180001, 7200000, i64::MAX as u64 / 1_000_000] {
+        let timed = xml.replace(r#"sandbox="go2""#, &format!(r#"sandbox="go2" request-millis="{ms}""#));
+        let plan = deployment(&timed).unwrap();
+        assert_eq!(plan.drivers[0].attachment.as_ref().unwrap().request_ns(), ms * 1_000_000);
+    }
     for invalid in [
         xml.replace(r#"uid="24002""#, r#"uid="24001""#),
         xml.replace(r#"gid="24002""#, r#"gid="0""#),
         xml.replace(r#"vm="body""#, r#"vm="absent""#),
         xml.replace(r#"sandbox="go2""#, r#"sandbox="../go2""#),
         xml.replace(r#"kind="executable""#, r#"kind="shared-library""#),
-        xml.replace(r#"sandbox="go2""#, r#"sandbox="go2" request-millis="180001""#),
+        xml.replace(r#"sandbox="go2""#, r#"sandbox="go2" request-millis="0""#),
+        xml.replace(r#"sandbox="go2""#, r#"sandbox="go2" request-millis="9223372036855""#),
         custom.replace("4096", "65537"),
         custom.replace("4096", "7"),
         custom.replace(r#"request-bytes="24""#, r#"request-bytes="0""#),

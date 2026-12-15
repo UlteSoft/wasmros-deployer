@@ -12,7 +12,6 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
 pub struct Launch {
     pub artifact: DriverArtifact,
@@ -87,11 +86,12 @@ impl Bootstrap {
     pub(crate) fn deliver(self, child: &Child, identity: (u32, u32)) -> Result<()> {
         let vm = Peer::pin(Credentials { pid: child.id(), uid: identity.0, gid: identity.1 })?;
         let record = self.server.bootstrap(self.binding, self.limits, &self.provider, &vm)?;
-        attachment::deliver(&self.courier, self.server, record, &self.provider, &vm, Duration::from_secs(2))
+        attachment::deliver_until(&self.courier, self.server, record, &self.provider, &vm,
+                                  None, crate::supervisor::stopping)
     }
 }
 
-pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File), Bootstrap)> {
+pub(crate) fn start(launch: &Launch, enrollment: File, observation: Option<std::io::PipeWriter>) -> Result<((Child, File), Bootstrap)> {
     let config = launch.artifact.attachment.as_ref().ok_or("missing driver attachment")?;
     let [courier, delivery] = attachment::carrier()?;
     let [client, server] = attachment::endpoints()?;
@@ -100,9 +100,8 @@ pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File),
         attachment::identifier()?, config.socket_contract,
     )?;
     let limits = Limits {
-        request_bytes: config.request_bytes.into(), response_bytes: config.response_bytes.into(), request_ns: u64::from(config.request_millis) * 1_000_000,
-        session_until_ns: attachment::monotonic_ns()?.checked_add(3_600_000_000_000)
-            .ok_or("attachment deadline overflow")?,
+        request_bytes: config.request_bytes.into(), response_bytes: config.response_bytes.into(), request_ns: config.request_ns(),
+        session_until_ns: attachment::NO_DEADLINE_NS,
     };
     let enrollment = retained(enrollment)?;
     let delivery = retained(delivery)?;
@@ -137,6 +136,12 @@ pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File),
         arguments.push(descriptor.as_raw_fd().to_string());
         robot_peer=Some(descriptor);
     } else if config.aimdk_frame_bytes!=0 {arguments.push(config.aimdk_frame_bytes.to_string());}
+    if let Some(writer) = &observation {
+        if robot_peer.is_none() || writer.as_raw_fd()<3 {
+            return Err("observation receipt requires an isolated site descriptor".into());
+        }
+        arguments.push(writer.as_raw_fd().to_string());
+    }
     let args = arguments
         .into_iter().map(CString::new).collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -173,7 +178,8 @@ pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File),
                 return Err(fail());
             }
             if robot_peer.as_ref().is_some_and(|p|libc::fcntl(p.as_raw_fd(),libc::F_SETFD,0)!=0){return Err(fail());}
-            let mut argv=[std::ptr::null();9];
+            if observation.as_ref().is_some_and(|p|libc::fcntl(p.as_raw_fd(),libc::F_SETFD,0)!=0){return Err(fail());}
+            let mut argv=[std::ptr::null();10];
             for (slot,arg) in argv.iter_mut().zip(&args){*slot=arg.as_ptr();}
             let envp = [std::ptr::null::<libc::c_char>()];
             libc::syscall(libc::SYS_execveat, image, c"".as_ptr(), argv.as_ptr(),
