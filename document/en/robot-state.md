@@ -1,6 +1,6 @@
 # Read-only robot_state deployment
 
-Use the matching SDK, runtime, provider and deployer. Assign distinct unprivileged identities to the VM, driver and source. Audit the robot inventory ID, exact versioned route, frame budget and read operation. Review resource controls, the signing policy and a fresh approval digest before commissioning. The signed observer must produce a protected final receipt, verified driver delivery and a successful process exit. Monitor alert delivery separately. See the [operator guide](README.md) and [Chinese deployment example](../zh/robot-state.md).
+Use the matching SDK, runtime, provider and deployer. Assign distinct unprivileged identities to the VM, driver and source. Audit the robot inventory ID, exact versioned route, frame budget and read operation. Before approval, pin the [offline lockfile](configuration-dependencies.md#offline-activation) for the signed module, driver and permissions in the entry XML. Review resource controls, the signing policy and a fresh approval digest before commissioning. The signed observer must produce a protected final receipt, verified driver delivery and a successful process exit. Monitor alert delivery separately. See the [operator guide](README.md) and [Chinese deployment example](../zh/robot-state.md).
 
 ## Command startup
 

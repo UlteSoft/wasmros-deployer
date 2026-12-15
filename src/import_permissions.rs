@@ -208,6 +208,8 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
         if let Some(kind) = applicable {
             let granted = rights.iter().any(|(key, enabled)| *enabled && match Permission::from_key(key) {
                 Some(Permission::LocalOperation { operation, .. } | Permission::Metadata { operation, .. }) => operation == name,
+                #[cfg(feature = "scenario-isolated")]
+                Some(Permission::Communication { operation, .. }) => operation == name,
                 Some(Permission::DriverRead(_) | Permission::AimdkDriver(..)) => name.starts_with("driver."),
                 _ => false,
             });
@@ -234,6 +236,8 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
             Permission::HideSelfReport => ("permission.report", true),
             Permission::HideAbi => ("abi", true),
             Permission::SelfReport(_) => ("permission.report", false),
+            #[cfg(feature = "scenario-isolated")]
+            Permission::Communication { operation, .. } => (operation, false),
             Permission::LocalOperation { operation, .. }
             | Permission::Metadata { operation, .. }
             | Permission::SceneOperation { operation, .. }

@@ -398,6 +398,48 @@ fn open_directory(path: &Path) -> Result<File> {
     Ok(directory)
 }
 
+#[path = "deployment.rs"]
+pub mod deployment;
+
+fn publish(directory: &File, destination: &std::ffi::CStr, bytes: &[u8]) -> Result<()> {
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(|e| e.to_string())?;
+    let name = std::ffi::CString::new(format!("pending-{:032x}", u128::from_le_bytes(random)))
+        .unwrap();
+    let mut file = open_at(
+        directory,
+        &name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )
+    .map_err(|e| e.to_string())?;
+    let result = (|| {
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        if unsafe {
+            libc::renameat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                directory.as_raw_fd(),
+                destination.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        directory.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        unsafe {
+            libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0);
+        }
+    }
+    result
+}
+
 fn read_approval(directory: &File) -> Result<Option<Record>> {
     match open_at(directory, c"approval", libc::O_RDONLY) {
         Ok(file) => {
@@ -475,42 +517,7 @@ impl Journal {
     }
     fn replace(&mut self, next: Record) -> Result<()> {
         let bytes = next.encode()?;
-        let mut random = [0u8; 16];
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut random))
-            .map_err(|e| e.to_string())?;
-        let name = std::ffi::CString::new(format!("pending-{:032x}", u128::from_le_bytes(random)))
-            .unwrap();
-        let mut file = open_at(
-            &self.directory,
-            &name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )
-        .map_err(|e| e.to_string())?;
-        let result = (|| {
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            if unsafe {
-                libc::renameat(
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
-                    self.directory.as_raw_fd(),
-                    c"approval".as_ptr(),
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            self.directory.sync_all().map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            unsafe {
-                libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0);
-            }
-        }
-        result?;
+        publish(&self.directory, c"approval", &bytes)?;
         self.record = Some(next);
         Ok(())
     }

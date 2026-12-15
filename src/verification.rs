@@ -199,6 +199,11 @@ impl FrozenFile {
         Self::copy_with(&mut source, limit, expected, false)
     }
 
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn executable(source: File, limit: u64, expected: &str) -> Result<Self> {
+        Self::copy_with(source, limit, Some(expected), true)
+    }
+
     fn copy_with(mut source: impl Read, limit: u64, expected: Option<&str>, elf: bool) -> Result<Self> {
         let name = std::ffi::CString::new("wros-admitted").unwrap();
         let mut flags = libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC;
@@ -291,7 +296,7 @@ pub fn admit_image(
     let trust = protected(trust, bundle, false)?;
     let scratch = private_scratch(scratch, bundle)?;
     let snapshot = create_snapshot(&scratch, module, digest, "wasm")?;
-    let signature = check_signature(&verifier, &snapshot.0, &trust, expected_id)?;
+    let signature = check_signature(&verifier, &snapshot.0, &trust, bundle, expected_id)?;
     let module = FrozenFile::copy(
         File::open(&snapshot.0).map_err(|e| e.to_string())?,
         MAX_MODULE,
@@ -395,6 +400,7 @@ pub struct NativeAdmission {
     signer_digest: String,
     bundle: PathBuf,
     verdict: Signature,
+    trust: Option<crate::driver_trust::DriverTrust>,
 }
 
 impl NativeAdmission {
@@ -405,6 +411,7 @@ impl NativeAdmission {
         policies: &Path,
         driver: &DriverArtifact,
         exception: Option<Signature>,
+        trust: Option<crate::driver_trust::DriverTrust>,
     ) -> Result<Self> {
         if driver.kind != "executable" {
             return Err("native launch requires an ELF executable".into());
@@ -414,11 +421,16 @@ impl NativeAdmission {
         let signer = policy(policies, driver.elf_signer.as_ref().ok_or("missing ELF signer policy")?, bundle)?;
         let signer_digest = crate::manifest::sha256(crate::manifest::open_regular(&signer, crate::manifest::MAX_XML)?)?;
         let image = FrozenFile::copy_with(local_file(directory, &driver.file)?, MAX_MODULE, Some(&driver.digest), true)?;
-        let mut admitted = Self { image, verifier, signer, signer_digest, bundle: bundle.into(), verdict: Signature::Verified };
+        if trust.is_some() && exception.is_some() { return Err("driver trust and signature waiver cannot be combined".into()); }
+        let mut admitted = Self { image, verifier, signer, signer_digest, bundle: bundle.into(), verdict: Signature::Verified, trust };
         let verdict = admitted.verify(true)?;
-        if verdict != Signature::Verified && exception != Some(verdict) {
+        if admitted.trust.is_some() && verdict != Signature::Unsigned {
+            return Err("driver trust applies only to a confirmed unsigned image".into());
+        }
+        if verdict != Signature::Verified && exception != Some(verdict) && !(verdict == Signature::Unsigned && admitted.trust.is_some()) {
             return Err(format!("{verdict:?} ELF signature rejected for {:?}", driver.id));
         }
+        if let Some(trust) = &admitted.trust { trust.verify()?; }
         admitted.verdict = verdict;
         Ok(admitted)
     }
@@ -427,7 +439,11 @@ impl NativeAdmission {
         self.verdict
     }
 
+    #[cfg(feature = "scenario-isolated")]
+    pub fn signer_sha256(&self) -> &str { &self.signer_digest }
+
     pub(crate) fn reverify(&self) -> Result<()> {
+        if let Some(trust) = &self.trust { trust.verify()?; }
         if self.verify(false)? != self.verdict {
             return Err("ELF verification outcome changed after review".into());
         }
@@ -462,12 +478,17 @@ impl NativeAdmission {
     }
 }
 
-fn check_signature(verifier: &Path, snapshot: &Path, trust: &Path, expected_id: Option<&str>) -> Result<Signature> {
+fn check_signature(verifier: &Path, snapshot: &Path, trust: &Path, bundle: &Path, expected_id: Option<&str>) -> Result<Signature> {
     let mut cmd = Command::new(verifier);
     cmd.args(["wasm", "secure", "verify"])
         .arg(snapshot)
         .arg("--policy")
         .arg(trust);
+    let detached = detached_policy_paths(trust, expected_id)?;
+    if !detached.is_empty() {
+        cmd.arg("--module-id").arg(expected_id.ok_or("detached verification needs a module identity")?);
+        for path in detached { cmd.arg("--detached").arg(protected(&path, bundle, false)?); }
+    }
     verify_with_receipt(cmd, |status, reason| {
         if status.code() == Some(1) {
             Signature::rejected(reason)
@@ -475,6 +496,33 @@ fn check_signature(verifier: &Path, snapshot: &Path, trust: &Path, expected_id: 
             None
         }
     }, true, expected_id)
+}
+
+/// Detached paths come only from the operator's protected native policy. The
+/// verifier and VM independently check the policy's exact attachment hashes.
+pub(crate) fn detached_policy_paths(trust: &Path, expected_id: Option<&str>) -> Result<Vec<PathBuf>> {
+    Ok(detached_policy_bindings(trust, expected_id)?.into_iter().map(|(path, _)| path).collect())
+}
+
+pub(crate) fn detached_policy_bindings(trust: &Path, expected_id: Option<&str>) -> Result<Vec<(PathBuf, String)>> {
+    let text = crate::manifest::xml_contents(crate::manifest::open_regular(trust, crate::manifest::MAX_XML)?)?;
+    let mut result = Vec::new();
+    for line in text.lines().filter_map(|line| line.strip_prefix("module_detached=")) {
+        let fields: Vec<_> = line.split('|').collect();
+        if fields.len() != 3 || !crate::manifest::libraries::identifier(fields[0]) || fields[1].len() != 64 ||
+            !fields[1].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("invalid protected detached attachment binding".into());
+        }
+        let id = expected_id.ok_or("detached policy requires an explicit module identity")?;
+        if fields[0] != id { continue; }
+        if result.len() == 8 { return Err("too many detached attachments".into()); }
+        let path = Path::new(fields[2]);
+        if !path.is_absolute() { return Err("detached attachment path must be absolute".into()); }
+        let path = protected_path(path, false)?;
+        if result.iter().any(|(prior, _)| prior == &path) { return Err("duplicate detached attachment path".into()); }
+        result.push((path, fields[1].into()));
+    }
+    Ok(result)
 }
 
 fn verify_with(
@@ -612,6 +660,31 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
     }
 
+    #[test]
+    fn detached_attachments_are_selected_only_from_protected_scoped_policy() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wros-detached-policy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700)).unwrap();
+        let attachment = root.join("signature.wsea");
+        fs::write(&attachment, b"evidence").unwrap();
+        fs::set_permissions(&attachment, fs::Permissions::from_mode(0o600)).unwrap();
+        let policy = root.join("policy");
+        let line = format!("module_detached=app|{}|{}\n", "a".repeat(64), attachment.display());
+        fs::write(&policy, &line).unwrap();
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(detached_policy_paths(&policy, Some("app")).unwrap(), vec![attachment.clone()]);
+        assert!(detached_policy_paths(&policy, Some("other")).unwrap().is_empty());
+        assert!(detached_policy_paths(&policy, None).is_err());
+        fs::write(&policy, format!("{line}{line}")).unwrap();
+        assert!(detached_policy_paths(&policy, Some("app")).is_err());
+        fs::write(&policy, "module_detached=app|bad|/tmp/file\n").unwrap();
+        assert!(detached_policy_paths(&policy, Some("app")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn native_image_descriptor_is_read_only_with_sealed_executable_mode() {
         let image = FrozenFile::copy_with(&b"fixture"[..], 64, None, true).unwrap();

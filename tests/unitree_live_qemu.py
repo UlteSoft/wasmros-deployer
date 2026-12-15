@@ -14,6 +14,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from qemu_supervisor import build_review_terminal, digest, pack
+from support.offline_lock import write_lock
 from unitree_live_build import MUJOCO_LIBRARY, MUJOCO_SHA256, PROFILES, SUPPORT, inventory, paths, strict_receipt
 from vendor_qualification import qualification_environment
 from vendor_unitree_mujoco import PINNED_INPUTS, require_digest
@@ -159,6 +160,12 @@ def deployment(p, root, inputs, profile, module, engine):
         ET.SubElement(rights, "interface", name=operation, expose="allow")
         ET.SubElement(rights, "local-resource", type="clock.steady", alias="steady", operation=operation, access="allow")
     write_xml(bundle / "rights.xml", rights)
+    manifest = bundle / "deployment.xml"
+    manifest.chmod(0o644)
+    write_lock(manifest, ["controller.wasm", "unitree-provider", contract.name, "driver-unitree/deployment.xml",
+                          "rights.xml", "driver-unitree/recommendations.xml"])
+    manifest.chmod(0o444)
+    manifest.with_suffix(".lock").chmod(0o444)
     return {str(path.relative_to(bundle)): digest(path) for path in sorted(bundle.rglob("*.xml"))}
 
 
@@ -239,6 +246,7 @@ def main():
                    "algorithm": args.app_algorithm, "build_sha256": digest(build / "build.json"),
                    "signed_inputs": signatures, "closure": closure, "manifests": manifests, "initramfs_sha256": digest(initrd),
                    "tools": inventory([Path(__file__).resolve(), SUPPORT.parent / "unitree_live_build.py", p["driver_config"],
+                                       SUPPORT / "offline_lock.py",
                                        SUPPORT.parent / "qemu_supervisor.py", SUPPORT.parent / "vendor_unitree_qemu.py",
                                        p["vm_source"] / "test/0073.ros-tests/support/source/security_wsea/algorithm_matrix.py",
                                        p["qemu"], p["bios"], p["kernel"]])}

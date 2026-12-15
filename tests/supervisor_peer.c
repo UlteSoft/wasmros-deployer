@@ -42,6 +42,10 @@ static int blocked_supervisor(char **argv) {
 
 int main(int argc,char **argv) {
     if(argc>2&&!strcmp(argv[1],"--blocked-supervisor"))return blocked_supervisor(argv+2);
+    if(argc==4&&!strcmp(argv[1],"--log-color")&&!strcmp(argv[2],"disable")&&!strcmp(argv[3],"--version")) {
+        puts("  * ROSv2 robot-scene host (independent; runtime authority defaults to zero)");
+        return 0;
+    }
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc<3 || getuid()==0 || getgid()==0 || prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)!=1) return 71;
     errno=0;int ownership=open("/run/wros-ownership",O_RDONLY|O_DIRECTORY);
@@ -75,7 +79,14 @@ int main(int argc,char **argv) {
     if(f<0){if(errno!=EROFS)return 74;}
     else{errno=0;n=write(f,"X",1);close(f);if(n!=-1 || errno!=EPERM)return 75;}
     printf("PEER confined uid=%u gid=%u sealed=1 namespace-pinned=1 pthread=1 device-filter=1\n",getuid(),getgid());
-    const char *mode=argv[2];
+    const char *mode=NULL;
+    for(int i=1;i+1<argc;++i) {
+        if(!strcmp(argv[i],"--wasm-set-main-module-name")) {
+            mode=argv[i+1];
+            break;
+        }
+    }
+    if(!mode)return 81;
     if(!strcmp(mode,"placement")||!strcmp(mode,"placementcrash")){
         cpu_set_t set;CPU_ZERO(&set);
         if(sched_getaffinity(0,sizeof set,&set)<0||CPU_COUNT(&set)!=1||!CPU_ISSET(1,&set))return 88;

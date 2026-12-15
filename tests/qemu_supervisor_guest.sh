@@ -3,6 +3,7 @@
 # never attaches host disks, devices, a shared filesystem or a network interface.
 set -eu
 export PATH=/bin
+. /bin/offline-lock.sh
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -26,6 +27,7 @@ fail() { echo "QEMU_SUPERVISOR_FAIL $*"; poweroff -f; exit 1; }
 trap 'fail unexpected-command-failure' EXIT
 pass() { echo "CASE $1 PASS"; }
 base() {
+    fixture_lock_vms /bundle/current.xml
     /bin/review-terminal /bin/wros-deployer run /bundle/current.xml --policy-root /trust \
         --cosign /bin/cosign --scratch-directory /scratch \
         --cgroup-parent /sys/fs/cgroup/delegated --accept-recommendations-through-risk --risk-accept-threshold 10 "$@"
@@ -125,6 +127,7 @@ test "$(grep -c 'started with PID' /stop.log)" = 1 || fail restart-after-stop
 empty; pass operator-stop-overrides-recovery
 
 printf '<deployment id="independent"><vm id="stop-independent" module="unsigned.wasm" sha256="%s" policy="body.policy" memory-bytes="134217728" pids="8" uid="10100" gid="10100"/></deployment>\n' "$digest" > /bundle/independent.xml
+fixture_lock_vms /bundle/independent.xml
 /bin/review-terminal /bin/wros-deployer run /bundle/independent.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --cgroup-parent /sys/fs/cgroup/delegated --accept-recommendations-through-risk --risk-accept-threshold 10 --runtime /bin/supervisor-peer --allow-unsigned "stop-independent=$digest" > /independent.log 2>&1 & independent=$!
 wait_started /independent.log 1
 loops=0
@@ -142,6 +145,7 @@ test "$(echo "$independent_pids" | wc -l)" = 2 || fail independent-members
     done
     printf '</deployment>\n'
 } > /bundle/current.xml
+fixture_lock_vms /bundle/current.xml
 /bin/strace -f -yy -e trace=write,pidfd_send_signal -o /tree-stop.trace \
     /bin/review-terminal /bin/wros-deployer run /bundle/current.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --cgroup-parent /sys/fs/cgroup/delegated --accept-recommendations-through-risk --risk-accept-threshold 10 --runtime /bin/supervisor-peer --allow-unsigned "stop-1=$digest" --allow-unsigned "stop-2=$digest" --allow-unsigned "stop-3=$digest" > /tree-stop.log 2>&1 & trace=$!
 wait_started /tree-stop.log 3
@@ -183,6 +187,7 @@ test "$(grep -c 'WARNING VM "flood" generation 1 diagnostic byte limit reached' 
 empty; pass bounded-diagnostic-flood
 
 configure floodstop false 0 134217728
+fixture_lock_vms /bundle/current.xml
 # Interactive admission uses one terminal. Apply backpressure directly to the
 # independent supervisor's real audit pipe after consuming that approval.
 mkdir -m 700 /state/floodstop-review
@@ -224,6 +229,7 @@ test "$(awk '/Mems_allowed_list:/{print $2}' /proc/$second/status)" = 1 || fail 
 # identities; matching only a GID is also an isolation failure.
 competitor() {
     printf '<deployment id="other"><vm id="normal" module="unsigned.wasm" sha256="%s" policy="body.policy" memory-bytes="134217728" pids="8" uid="%s" gid="%s"/></deployment>\n' "$digest" "$1" "$2" > /bundle/other.xml
+    fixture_lock_vms /bundle/other.xml
     /bin/review-terminal /bin/wros-deployer run /bundle/other.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --cgroup-parent /sys/fs/cgroup/delegated --runtime /bin/supervisor-peer --accept-recommendations-through-risk --risk-accept-threshold 10 --allow-unsigned "normal=$digest"
 }
 if competitor 10001 11001 > /uid-conflict.log 2>&1; then fail uid-collision-accepted; fi
@@ -352,12 +358,18 @@ if test -f /bundle/clock.signed.wasm; then
     chown -R 10001:10001 /state/clock-vm
     clockdigest=$(sha256sum /bundle/clock.signed.wasm); clockdigest=${clockdigest%% *}
     printf '<deployment id="cell"><vm id="clock" module="clock.signed.wasm" sha256="%s" policy="clock-admission.policy" vm-policy="clock-vm.policy" recommendations="clock-rights.xml" memory-bytes="%s" engine="interpreter" pids="16" uid="10001" gid="10001"/></deployment>\n' "$clockdigest" "$sdk_memory" > /bundle/current.xml
+    fixture_lock_vms /bundle/current.xml
+    cp /bundle/clock-rights.xml /bundle/approved-clock-rights.xml
     set -- /bundle/current.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --runtime /bin/uwvm2-ros --cgroup-parent /sys/fs/cgroup/delegated --state-directory /state/clock-review
     /bin/review-terminal /bin/wros-deployer authorize "$@" --accept-recommendations-through-risk --risk-accept-threshold 10 > /clock-authorize.log 2>&1 || { cat /clock-authorize.log; fail clock-approval; }
     printf '<recommendations/>\n' > /bundle/clock-rights.xml
+    if /bin/wros-deployer resume "$@" > /clock-tamper.log 2>&1; then fail clock-tamper-accepted; fi
+    grep -q 'E_BUNDLE_INCOMPLETE' /clock-tamper.log || { cat /clock-tamper.log; fail clock-tamper-error; }
+    cp /bundle/approved-clock-rights.xml /bundle/clock-rights.xml
     /bin/wros-deployer resume "$@" > /clock-resume.log 2>&1 || { cat /clock-resume.log; fail clock-resume; }
     grep -Fq 'split32|1|' /state/clock-vm/state || fail clock-secondary-signature-check
     empty; pass clock-cold-start-preserves-reviewed-reads
+    printf '<recommendations/>\n' > /bundle/clock-rights.xml
     if base --runtime /bin/uwvm2-ros > /clock-empty.log 2>&1; then fail unexpected-clock-read; fi
     grep -Fq 'clock_time_get' /clock-empty.log || { cat /clock-empty.log; fail clock-hidden-diagnostic; }
     grep -Fq 'namespace permission is disabled' /clock-empty.log || { cat /clock-empty.log; fail clock-hidden-reason; }
@@ -377,9 +389,13 @@ if test -f /bundle/schedule.signed.wasm; then
         mkdir -m 700 "$review"
         cp /bundle/schedule-rights.xml /bundle/local-rights.xml
         printf '<deployment id="cell"><vm id="schedule" module="schedule.signed.wasm" sha256="%s" policy="schedule-admission.policy" vm-policy="schedule-vm.policy" recommendations="local-rights.xml" memory-bytes="%s" engine="%s" pids="16" uid="10001" gid="10001"/></deployment>\n' "$digest_schedule" "$sdk_memory" "$engine" > /bundle/current.xml
+        fixture_lock_vms /bundle/current.xml
         set -- /bundle/current.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --runtime /bin/uwvm2-ros --cgroup-parent /sys/fs/cgroup/delegated --state-directory "$review"
         /bin/review-terminal /bin/wros-deployer authorize "$@" --accept-recommendations-through-risk --risk-accept-threshold 10 > /schedule.log 2>&1 || { cat /schedule.log; fail schedule-approval; }
         printf '<recommendations/>\n' > /bundle/local-rights.xml
+        if /bin/wros-deployer resume "$@" > /schedule-tamper.log 2>&1; then fail schedule-tamper-accepted; fi
+        grep -q 'E_BUNDLE_INCOMPLETE' /schedule-tamper.log || { cat /schedule-tamper.log; fail schedule-tamper-error; }
+        cp /bundle/schedule-rights.xml /bundle/local-rights.xml
         /bin/wros-deployer resume "$@" >> /schedule.log 2>&1 || { cat /schedule.log; fail schedule-resume; }
         grep -Fq 'local guard resource "signal" operation guard.take: deny' /schedule.log || fail schedule-review
         if grep -Fq -- '--wasip1-single-create' /schedule.log; then fail unexpected-wasi-policy; fi
@@ -415,6 +431,8 @@ mkdir /state/journal
 chmod 700 /state/journal
 configure stop true 2 134217728 'recommendations="permissions.xml"'
 printf '<recommendations><interface name="abi" expose="deny"/></recommendations>\n' > /bundle/permissions.xml
+fixture_lock_vms /bundle/current.xml
+cp /bundle/permissions.xml /bundle/approved-permissions.xml
 cp /bundle/current.xml /bundle/original.xml
 set -- /bundle/current.xml --policy-root /trust --cosign /bin/cosign --scratch-directory /scratch --cgroup-parent /sys/fs/cgroup/delegated --runtime /bin/supervisor-peer --state-directory /state/journal
 # Independently approved stale state must not reclaim a live manager's tree.
@@ -448,6 +466,7 @@ sleep .1
 old=$(cat /sys/fs/cgroup/delegated/wros-cell/vm-stop/cgroup.procs)
 test -n "$old" || fail missing-hostile-survivor
 configure stop true 2 67108864 'recommendations="permissions.xml"'
+fixture_lock_vms /bundle/current.xml
 if /bin/wros-deployer resume "$@" > /durable-binding.log 2>&1; then fail accepted-changed-approval; fi
 grep -q 'no matching durable approval' /durable-binding.log || { cat /durable-binding.log; fail wrong-binding-denial; }
 test -n "$(cat /sys/fs/cgroup/delegated/wros-cell/vm-stop/cgroup.procs)" || fail killed-before-binding-validation
@@ -461,6 +480,9 @@ rmdir /sys/fs/cgroup/delegated/wros-cell/unapproved
 pass state-unknown-cgroup-rejected-before-reclaim
 # Editing the recommendation cannot silently change the previously approved map.
 printf '<recommendations><interface name="abi" expose="allow"/></recommendations>\n' > /bundle/permissions.xml
+if /bin/wros-deployer resume "$@" > /durable-recommendation-tamper.log 2>&1; then fail accepted-changed-recommendation; fi
+grep -q 'E_BUNDLE_INCOMPLETE' /durable-recommendation-tamper.log || { cat /durable-recommendation-tamper.log; fail wrong-recommendation-tamper-error; }
+cp /bundle/approved-permissions.xml /bundle/permissions.xml
 /bin/wros-deployer resume "$@" > /durable-second.log 2>&1 & manager=$!
 wait_started /durable-second.log 1
 grep -q 'generation 2 started' /durable-second.log || fail lost-persisted-generation

@@ -7,7 +7,7 @@ use std::os::unix::{fs::FileExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub struct Features { ros1: bool, ros2: bool, wasi64: bool }
+pub struct Features { rosv2: bool, ros1: bool, ros2: bool, wasi64: bool }
 impl Features {
     /// Ordinary ROSv2 and Preview 1 command imports are part of the managed product profile.
     /// These optional build switches also affect whether the generated CLI is accepted.
@@ -19,10 +19,17 @@ impl Features {
     fn parse(report: &[u8]) -> Self {
         let has = |expected: &[u8]| report.split(|byte| *byte == b'\n').any(|line| line.trim_ascii() == expected);
         Self {
+            rosv2: has(b"* ROSv2 robot-scene host (independent; runtime authority defaults to zero)"),
             ros1: has(b"* Deprecated ROSv1 imports for ROS 1 (explicit build opt-in)"),
             ros2: has(b"* Deprecated ROSv1 imports for ROS 2 (explicit build opt-in)"),
             wasi64: has(b"* Support Imported WASI Preview 1 (With WASM64 Extension)"),
         }
+    }
+
+    /// Every managed launch configures a ROSv2 scene, including an empty one.
+    /// Check before starting any attached native driver.
+    pub fn require_scene(&self) -> Result<()> {
+        if self.rosv2 { Ok(()) } else { Err("selected VM build lacks the required ROSv2 scene host".into()) }
     }
 
     pub fn unsupported(&self, key: &str) -> bool {
@@ -73,6 +80,21 @@ impl Features {
         let mut data = vec![0; length as usize];
         output.read_exact_at(&mut data, 0).map_err(|e| e.to_string())?;
         Ok(Self::parse(&data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Features;
+
+    #[test]
+    fn managed_scene_requires_the_exact_vm_feature() {
+        assert!(Features::parse(b"Feature:\n  * ROSv2 robot-scene host (independent; runtime authority defaults to zero)\n")
+            .require_scene().is_ok());
+        assert!(Features::parse(b"Feature:\n  * Support Imported WASI Preview 1\n")
+            .require_scene().is_err());
+        assert!(Features::parse(b"not * ROSv2 robot-scene host (independent; runtime authority defaults to zero)\n")
+            .require_scene().is_err());
     }
 }
 

@@ -31,7 +31,7 @@ python3 -m robot_state.deployment --profile "$SITE_PROFILE" --bundle "$BUNDLE" \
   --driver-memory-bytes "$DRIVER_BYTES" --driver-pids "$DRIVER_PIDS" --driver-cpu-micros "$DRIVER_CPU_US"
 ```
 
-核对文件和摘要后审查建议权限。VM 的 `robot-state-version` 必须与 `robot-state-route` 的版本完全一致。允许的操作仅为该版本的 `:read:/state`，别名为 `joint-state`。只有实际导入本地稳态时钟的程序才需要 `--steady-clock`。禁止通配路由、变更机型后沿用旧摘要或将现场发布者视作厂商授权证明。
+审批前，按[离线激活](configuration-dependencies.md#离线激活)在入口 XML 中固定锁文件，覆盖签名后的模块、驱动和权限文件。核对文件和摘要后审查建议权限。VM 的 `robot-state-version` 必须与 `robot-state-route` 的版本完全一致。允许的操作仅为该版本的 `:read:/state`，别名为 `joint-state`。只有实际导入本地稳态时钟的程序才需要 `--steady-clock`。禁止通配路由、变更机型后沿用旧摘要或将现场发布者视作厂商授权证明。
 
 ```sh
 wros-deployer run "$BUNDLE/deployment.xml" \

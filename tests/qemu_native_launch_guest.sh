@@ -221,8 +221,11 @@ if test -f /bundle/payload-default.xml; then
 fi
 elf_check=/bin/test-elf-verifier
 echo test > /run/replace-image
-exercise sealed-replacement
+if run sealed-replacement >/run/replaced.log 2>&1; then exit 1; fi
+$b grep -F 'E_BUNDLE_INCOMPLETE' /run/replaced.log
 $b grep -F 'source name no longer refers' /bundle/swap-provider
+$b cp /bundle/unitree-provider /bundle/swap-provider
+exercise sealed-replacement
 echo WROS_NATIVE_LAUNCH_PASS
 trap - EXIT
 $b poweroff -f

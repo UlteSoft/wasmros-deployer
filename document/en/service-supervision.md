@@ -45,6 +45,7 @@ The XML must explicitly budget the manager:
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <supervisor memory-bytes="536870912" pids="128" cpu-micros="100000"
               cpus="0" memory-nodes="0"/>
   <vm id="body" module="body.wasm" sha256="REPLACE_WITH_64_LOWERCASE_HEX"

@@ -27,7 +27,7 @@ pub fn append(
         .drivers
         .iter()
         .filter_map(|d| d.attachment.as_ref().map(|a| (d, a)))
-        .filter(|(_, a)| a.vm == vm.id && rights.get(&a.grant()) == Some(&true))
+        .filter(|(_, a)| a.serves(&vm.id) && rights.get(&a.grant()) == Some(&true))
         .collect::<Vec<_>>();
     use crate::agibot as platform;
     for (namespace, codec, version) in [

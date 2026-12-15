@@ -12,10 +12,9 @@
 //! a trusted receiver for command semantics. Root and the kernel remain trusted.
 use crate::manifest::Result;
 use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 pub const MAX_RULES: usize = 128;
@@ -70,29 +69,11 @@ impl Device {
         {
             return Err("invalid device path component".into());
         }
-        let mut directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open("/")
-            .map_err(|e| e.to_string())?;
+        let mut directory = crate::manifest::pin_directory(Path::new("/"))?;
         protected_directory(&directory)?;
         for (index, part) in parts.iter().enumerate() {
-            let name = CString::new(*part).map_err(|e| e.to_string())?;
             let last = index + 1 == parts.len();
-            let fd = unsafe {
-                libc::openat(
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_PATH
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC
-                        | if last { 0 } else { libc::O_DIRECTORY },
-                )
-            };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            directory = unsafe { File::from_raw_fd(fd) };
+            directory = crate::manifest::pin_path_at(Some(&directory), Path::new(part), !last)?;
             if !last {
                 protected_directory(&directory)?;
             }

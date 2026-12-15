@@ -12,6 +12,9 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+#[cfg(feature = "scenario-isolated")]
+use std::time::Duration;
 
 pub struct Launch {
     pub artifact: DriverArtifact,
@@ -22,6 +25,9 @@ pub struct Launch {
 impl Launch {
     pub fn new(artifact: DriverArtifact, admission: NativeAdmission, root: &Path, bundle: &Path) -> Result<Self> {
         let attachment = artifact.attachment.as_ref().ok_or("run needs an explicit driver attachment")?;
+        if attachment.shared() && admission.verdict() != crate::verdict::Signature::Verified {
+            return Err("shared read-only drivers require a verified signature".into());
+        }
         let root = verification::protected(root, bundle, true)?;
         if root == Path::new("/") || bundle.starts_with(&root) {
             return Err("driver sandbox root must be independent of the submitted bundle".into());
@@ -42,7 +48,7 @@ impl Launch {
 
 /// A one-use bootstrap, retained only in the trusted supervisor.
 pub(crate) struct Bootstrap {
-    provider: Peer,
+    provider: Arc<Peer>,
     server: Endpoint,
     client: Endpoint,
     courier: File,
@@ -58,6 +64,22 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|n| format!("{n:02x}")).collect()
 }
 impl Bootstrap {
+    // Each client gets its own socket pair, keys, session and VM binding.
+    // Only the supervisor retains this sequential bootstrap courier. No VM
+    // can see another client's channel or bootstrap descriptors.
+    pub(crate) fn additional_reader(&self) -> Result<Self> {
+        let [client, server] = attachment::endpoints()?;
+        let binding = Binding::fresh(self.binding.deployment, attachment::identifier()?,
+            attachment::identifier()?, self.binding.provider, self.binding.contract)?;
+        Ok(Self {
+            provider: Arc::clone(&self.provider), client, server, binding, limits: self.limits,
+            courier: self.courier.try_clone().map_err(|e| e.to_string())?,
+        })
+    }
+
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn session(&self) -> [u8; 16] { self.binding.session }
+
     pub(crate) fn vm_arguments(&self, launch: &Launch, vm: &str) -> (Vec<String>, [i32; 3]) {
         let config = launch.artifact.attachment.as_ref().unwrap();
         let alias = config.alias.as_str();
@@ -83,9 +105,15 @@ impl Bootstrap {
         (args, inherited)
     }
 
-    pub(crate) fn deliver(self, child: &Child, identity: (u32, u32)) -> Result<()> {
+    pub(crate) fn deliver(self, child: &Child, identity: (u32, u32), confirmed: bool) -> Result<()> {
         let vm = Peer::pin(Credentials { pid: child.id(), uid: identity.0, gid: identity.1 })?;
         let record = self.server.bootstrap(self.binding, self.limits, &self.provider, &vm)?;
+        #[cfg(feature = "scenario-isolated")]
+        if confirmed {
+            return attachment::deliver_confirmed(&self.courier, self.server, record, &self.provider, &vm, Duration::from_secs(2));
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        if confirmed { return Err("confirmed simulation bootstrap is unavailable".into()); }
         attachment::deliver_until(&self.courier, self.server, record, &self.provider, &vm,
                                   None, crate::supervisor::stopping)
     }
@@ -117,6 +145,10 @@ pub(crate) fn start(launch: &Launch, enrollment: File, observation: Option<std::
     let mut arguments = vec![launch.artifact.id.clone(), fd.to_string(), parent.to_string(),
                 uid.to_string(), gid.to_string(), config.aimdk.map_or("read-only",|r|r.key).into()];
     let mut robot_peer=None;
+    if config.shared() {
+        // The read-only provider receives one validated bootstrap per client.
+        arguments.push(config.clients().count().to_string());
+    }
     if let (Some(directory),Some(uid))=(&launch.aimdk_peer_dir,config.aimdk_peer_uid) {
         // Operator-owned directory and digest-only leaf. The sandbox receives one
         // connected descriptor. Its socket/connect/bind filters remain in force.
@@ -201,5 +233,5 @@ pub(crate) fn start(launch: &Launch, enrollment: File, observation: Option<std::
             return Err(error);
         }
     };
-    Ok(((child, pidfd), Bootstrap { provider, server, client, courier, binding, limits }))
+    Ok(((child, pidfd), Bootstrap { provider: Arc::new(provider), server, client, courier, binding, limits }))
 }

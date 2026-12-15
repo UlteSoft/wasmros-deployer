@@ -6,6 +6,7 @@ pub mod containment;
 pub mod dds_link;
 pub mod devices;
 pub mod driver;
+pub mod driver_trust;
 pub mod fast_sha256;
 pub mod guest_imports;
 pub mod import_permissions;
@@ -16,12 +17,32 @@ pub mod ownership;
 pub mod placement;
 pub mod policy_audit;
 pub mod recovery;
+pub mod receipt;
 pub mod runtime_features;
 #[cfg(feature = "recovery-preflight")]
 pub mod recovery_module;
 pub mod service;
 pub mod state;
 pub mod supervisor;
+pub mod guest_observation;
+#[cfg(feature = "scenario-isolated")]
+pub mod simulation_dds;
+#[cfg(feature = "scenario-isolated")]
+pub mod scenario_crash;
+#[cfg(feature = "scenario-isolated")]
+pub mod scenario_driver_leases;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_network;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_operations;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_profile;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_scene;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_session;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_worker;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;

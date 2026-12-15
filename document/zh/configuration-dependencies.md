@@ -6,6 +6,7 @@
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <include file="telemetry/process.xml"/>
 </deployment>
 ```
@@ -33,7 +34,24 @@
 
 被引用的权限文件也以 `recommendations` 为根元素。审查界面列出源文件、摘要、待运行文件和有效权限。同一文件被多条路径引用时，在每个依赖图内只展开一次。不同声明中的重复权限、循环引用、符号链接、绝对路径和缺失文件会导致预检失败。一次审查最多读取 256 个 XML 文件，合计上限 8 MiB。单个图的深度上限为 16，展开后的大小上限为 256 KiB。
 
-运行部署时，部署器在第一个权限提示前检查全部 Wasm 和 ELF。消费批准记录前会复核本次审阅的 XML。持久化恢复绑定部署配置的依赖图，并使用每个 VM 此前确认的权限。变更工作负载声明后需要重新批准。
+## 离线激活
+
+每次启动都要求入口 XML 声明一个 `lockfile`。先生成锁文件，再填写入口中的锁文件长度与摘要。将每项长度替换为实际字节数，摘要替换为完整交付文件（包括末尾换行）的 64 位小写十六进制 SHA-256。上例的 `release.lock` 需包含以下文件。
+
+```xml
+<lock version="1">
+  <object file="telemetry/process.xml" size="BYTES" sha256="SHA256"/>
+  <object file="telemetry/reader.wasm" size="BYTES" sha256="SHA256"/>
+  <object file="telemetry/rights.xml" size="BYTES" sha256="SHA256"/>
+  <object file="common/clocks.xml" size="BYTES" sha256="SHA256"/>
+</lock>
+```
+
+锁文件覆盖全部片段、推荐文件、Wasm 库、驱动、接入契约与 DDS 安全文档。分离签名和信任资料使用同样的属性，元素名分别为 `signature` 和 `trust`。入口 XML 和锁文件本身不列入清单。管理员策略、受信签发者和验签所用的受保护副本仍置于包外。部署器在激活前再次核对本地文件，缺失或不符时返回 `E_BUNDLE_INCOMPLETE`，不会联网补齐。恢复时继续采用已批准的权限。
+
+将策略根目录下的 `.wros-deployments` 放在持久存储上，仅允许部署器所有者写入。同一目标或共享驱动的管理器须使用同一个受保护的策略根目录。部署 ID 标识目标。安全代际低于已提交值时返回 `E_SECURITY_ROLLBACK`。每个共享驱动客户端须有对应的锁文件条目，例如 `<shared-driver driver="sensor" vm="telemetry" contract-id="sensor-bus" fencing-generation="7"/>`。同一契约的客户端须使用相同代际。过时代际返回 `E_FENCING_STALE_GENERATION`。驱动访问前更新的代际在恢复后仍然有效。成员关系不授予设备权限。
+
+`target-ID.xml` 记录活跃代次、已提交代次和最近一次部署。此前的尝试保存在 `receipt-ID-ATTEMPT.xml`。监管及观测成功后提交。发生失败或中断后再次部署时，恢复流程将活跃引用还原到最近一次提交。冷启动授权和物理设备恢复各自独立。存储层需防止记录被删除或被整盘回滚。
 
 ## 同一 VM 内的 Wasm 库
 
@@ -41,6 +59,7 @@
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <vm id="telemetry" module-id="example.telemetry" module="telemetry.wasm"
       sha256="0000000000000000000000000000000000000000000000000000000000000000"
       policy="admission.policy" vm-policy="runtime.policy"

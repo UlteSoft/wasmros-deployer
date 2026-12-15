@@ -34,8 +34,10 @@ def main():
     root=a.output/'root';shutil.copytree(a.baseline/'root',root,symlinks=True)
     source=Path(__file__).with_name('qemu_powerloss_guest.sh')
     shutil.copyfile(source,root/'init');(root/'init').chmod(0o755)
+    lock_helper=Path(__file__).with_name('support')/'offline_lock.sh'
+    shutil.copyfile(lock_helper,root/'bin/offline-lock.sh')
     terminal_source=build_review_terminal(root)
-    for app in ('insmod','dd','rm'):
+    for app in ('insmod','dd','rm','sed','sort'):
         path=root/'bin'/app
         if not path.exists():path.symlink_to('busybox')
     # Order is explicit: prerequisites precede filesystems and block drivers.
@@ -68,7 +70,7 @@ def main():
     base=[old[0],'-nodefaults','-machine','q35','-accel','tcg,thread=multi','-cpu','max','-smp','2','-m','2048','-display','none','-serial','stdio','-monitor','none','-nic','none','-no-reboot',
           '-bios',value('-bios'),'-L',value('-L'),'-kernel',value('-kernel'),'-initrd',str(image),
           '-drive',f'file={disk},format=raw,if=none,id=state,cache=writeback','-device','virtio-blk-pci,drive=state,serial=wros-test']
-    inputs=[Path(__file__).resolve(),source,terminal_source,Path(__file__).with_name('qemu_supervisor.py'),a.baseline/'results.json',a.kernel_package,a.ext4_package,a.storage_package,
+    inputs=[Path(__file__).resolve(),source,lock_helper,terminal_source,Path(__file__).with_name('qemu_supervisor.py'),a.baseline/'results.json',a.kernel_package,a.ext4_package,a.storage_package,
             root/'bin/wros-deployer',root/'bin/uwvm2-ros',root/'bin/cosign',Path(value('-kernel'))]
     results={'complete':False,'scope':'x86_64 QEMU power loss, kernel boot identity, durable cold starts and ENOSPC; no physical safety or systemd claim',
              'inputs':{str(path.resolve()):digest(path) for path in inputs},'disk_bytes':disk.stat().st_size,'cases':[],

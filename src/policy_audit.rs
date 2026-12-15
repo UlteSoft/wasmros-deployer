@@ -70,7 +70,7 @@ pub fn operation_risk(name: &str) -> Risk {
     let (score, reason) = match name {
         "abi" => (0, "reports the ROSv2 ABI version"),
         "clock.read" => (0, "reads a clock through a separately authorized handle"),
-        "permission.report" | "type.describe" => (1, "exposes permission or type metadata"),
+        "permission.report" | "type.describe" | "communication.profile.describe" => (1, "exposes permission or type metadata"),
         "clock.create"
         | "timer.create"
         | "timer.reset"
@@ -299,6 +299,8 @@ pub fn permission_risk(name: &str) -> Risk {
             | Permission::LocalOperation { operation, .. }
             | Permission::SceneOperation { operation, .. },
         ) => operation_risk(operation),
+        #[cfg(feature = "scenario-isolated")]
+        Some(Permission::Communication { operation, .. }) => operation_risk(operation),
         Some(Permission::DdsOperation { operation, .. }) => match operation_risk(operation) {
             Risk::Scored(s, reason) => Risk::Scored(s.max(5), reason),
             Risk::Unassessed(r) => Risk::Unassessed(r),
@@ -611,7 +613,7 @@ mod tests {
     #[test]
     fn scores_100_percent_of_all_universal_platform_clock_and_dds_permissions() {
         let mut checked = 0usize;
-        for op in include_str!("../protocol/ros-interfaces.txt").lines() {
+        for op in include_str!("../protocol/ros-interfaces.txt").lines().filter(|op| crate::manifest::known_interface(op)) {
             assert!(
                 matches!(operation_risk(op), Risk::Scored(0..=10, _)),
                 "unassessed universal operation {op}"
@@ -622,7 +624,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 163);
+        assert_eq!(checked, 163 + usize::from(cfg!(feature = "scenario-isolated")));
 
         for extra_op in ["resource.observe", "data.export"] {
             assert!(

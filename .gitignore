@@ -1,6 +1,7 @@
 .tmp/
 target/
 build/
+/releases/
 __pycache__/
 *.py[cod]
 *.profraw

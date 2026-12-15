@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[path = "manifest_bundle.rs"]
 pub mod bundle;
+#[path = "offline.rs"]
+pub mod offline;
 #[path = "wasm_libraries.rs"]
 pub mod libraries;
 
@@ -108,6 +110,9 @@ pub struct DriverArtifact {
 #[derive(Clone, Debug)]
 pub struct DriverAttachment {
     pub vm: String,
+    // Populated only from authenticated lock membership. The VM declared by
+    // the manifest remains a required client of this one provider.
+    readers: Vec<String>,
     pub alias: String,
     pub socket_contract: [u8; 32],
     pub aimdk: Option<&'static crate::agibot::Route>,
@@ -130,6 +135,15 @@ impl DriverAttachment {
     pub fn request_ns(&self) -> u64 {
         self.request_millis.map_or(crate::attachment::NO_DEADLINE_NS, |ms| ms * 1_000_000)
     }
+    pub fn clients(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.vm.as_str()).chain(self.readers.iter().map(String::as_str))
+    }
+    pub fn serves(&self, vm: &str) -> bool {
+        self.clients().any(|id| id == vm)
+    }
+    pub fn shared(&self) -> bool {
+        !self.readers.is_empty()
+    }
     pub fn grant(&self) -> String {
         self.aimdk.map_or_else(|| format!("driver/{}/buffer.read",self.alias),|route| route.grant(&self.alias))
     }
@@ -149,6 +163,7 @@ impl DriverAttachment {
 #[derive(Debug)]
 pub struct Deployment {
     pub id: String,
+    pub lockfile: Option<offline::Lockfile>,
     pub processes: Vec<Process>,
     pub drivers: Vec<DriverArtifact>,
     pub dds_links: Vec<crate::dds_link::DdsLink>,
@@ -170,12 +185,22 @@ pub fn read_xml(p: &Path) -> Result<String> {
 
 /// Acquire a reference without opening file contents, then admit a regular file.
 pub(crate) fn open_regular(path: &Path, maximum: u64) -> Result<File> {
-    let pin = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    reopen_regular(pin, maximum)
+    reopen_regular(pin_path_at(None, path, false)?, maximum)
+}
+
+pub fn pin_directory(path: &Path) -> Result<File> {
+    pin_path_at(None, path, true)
+}
+
+/// Pin the final component without opening its contents. O_PATH must reach
+/// the kernel even for FIFOs and device nodes whose read-open has side effects.
+pub(crate) fn pin_path_at(parent: Option<&File>, path: &Path, directory: bool) -> Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let parent_fd = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 { return Err(io::Error::last_os_error().to_string()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Check an O_PATH handle before reopening the same inode. Special files can
@@ -247,6 +272,7 @@ fn flag(node: Node, name: &str) -> Result<bool> {
     }
 }
 pub fn known_interface(key: &str) -> bool {
+    if key == "communication.profile.describe" { return cfg!(feature = "scenario-isolated"); }
     static SORTED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     let table = SORTED.get_or_init(|| {
         let mut names: Vec<&'static str> = include_str!("../protocol/ros-interfaces.txt")
@@ -310,6 +336,8 @@ pub enum Permission<'a> {
     StartupInterface(&'a str),
     StartupGrant(&'a str),
     LocalOperation { kind: &'a str, alias: &'a str, operation: &'a str },
+    #[cfg(feature = "scenario-isolated")]
+    Communication { kind: &'a str, alias: &'a str, operation: &'a str },
     SelfReport(&'a str),
     DriverRead(&'a str),
     AimdkCodec,
@@ -335,6 +363,21 @@ pub enum Permission<'a> {
     DdsOperation { link: &'a str, kind: &'a str, alias: &'a str, target: &'a str, wire_type: &'a str, operation: &'a str },
 }
 impl<'a> Permission<'a> {
+    #[cfg(feature = "scenario-isolated")]
+    fn communication(kind: &'a str, alias: &'a str, operation: &'a str) -> Option<Self> {
+        if !id(alias) || 16 + kind.len() + alias.len() + operation.len() > 128 { return None; }
+        let common = matches!(operation, "communication.profile.describe" | "resource.observe" | "resource.close" | "capability.revoke");
+        let creation = matches!(operation, "communication.open.take" | "communication.open.cancel" | "request.describe" | "request.release");
+        let specific = match kind {
+            "context" => matches!(operation, "context.open" | "context.describe" | "context.shutdown"),
+            "node" => creation || matches!(operation, "node.open" | "node.describe"),
+            "type" => operation == "type.describe",
+            "topic" => creation || matches!(operation, "topic.open" | "topic.describe" | "topic.publish" |
+                "topic.reserve" | "topic.acknowledge" | "topic.release"),
+            _ => return None,
+        };
+        (common || specific).then_some(Self::Communication { kind, alias, operation })
+    }
     /// Host scheduling resources are private to the named VM. Validate all three
     /// fields before forming a durable review key or emitting a VM argument.
     fn local(kind: &'a str, alias: &'a str, operation: &'a str) -> Option<Self> {
@@ -430,6 +473,12 @@ impl<'a> Permission<'a> {
             let (alias, operation) = rest.split_once('/')?;
             return Self::local(kind, alias, operation);
         }
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(rest) = key.strip_prefix("communication/") {
+            let (kind, rest) = rest.split_once('/')?;
+            let (alias, operation) = rest.split_once('/')?;
+            return Self::communication(kind, alias, operation);
+        }
         if let Some(scene) = key.strip_prefix("scene/") {
             if key.len() > 256 { return None; }
             let (kind, rest) = scene.split_once('/')?;
@@ -442,7 +491,7 @@ impl<'a> Permission<'a> {
                 | "arbiter" | "cache" | "input");
             let valid_target = !target.is_empty() && !target.starts_with('-') && !matches!(target, "." | "..")
                 && target.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
-            let valid_binding = !binding.is_empty() && !binding.starts_with('-')
+            let valid_binding = !binding.is_empty() && !binding.starts_with('-') && binding != "native-communication"
                 && binding.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
             let valid_op = known_interface(operation)
                 || matches!(operation, "resource.close" | "resource.observe" | "capability.revoke" | "request.describe" | "request.release" | "data.export");
@@ -516,6 +565,14 @@ pub struct ReviewedGrant<'a> {
     pub binding: &'a str,
     pub operations: Vec<&'a str>,
 }
+#[cfg(feature = "scenario-isolated")]
+pub fn validate_communication_scope(rights: &BTreeMap<String, bool>, isolated_dds: bool) -> Result<()> {
+    if !isolated_dds && rights.keys().any(|key| matches!(Permission::from_key(key), Some(Permission::Communication { .. }))) {
+        return Err("native communication grants require the isolated DDS scenario entry".into());
+    }
+    Ok(())
+}
+
 pub fn reviewed_grants(rights: &BTreeMap<String, bool>) -> Result<BTreeMap<&str, ReviewedGrant<'_>>> {
     if rights.len() > MAX_PERMISSIONS {
         return Err("permission count exceeds budget".into());
@@ -530,6 +587,8 @@ pub fn reviewed_grants(rights: &BTreeMap<String, bool>) -> Result<BTreeMap<&str,
         let (alias, kind, target, binding, operation) = match Permission::from_key(key).ok_or("unknown reviewed permission")? {
             Permission::LocalOperation { kind, alias, operation } => (alias, kind, alias, "local", operation),
             Permission::Metadata { kind, alias, target, operation } => (alias, kind, target, "metadata", operation),
+            #[cfg(feature = "scenario-isolated")]
+            Permission::Communication { kind, alias, operation } => (alias, kind, alias, "native-communication", operation),
             Permission::SceneOperation { kind, alias, target, binding, operation } => (alias, kind, target, binding, operation),
             Permission::DdsOperation { kind, alias, target, operation, .. } => {
                 (alias, kind, target, "dds-link", operation)
@@ -545,7 +604,7 @@ pub fn reviewed_grants(rights: &BTreeMap<String, bool>) -> Result<BTreeMap<&str,
     aliases.retain(|_, grant| !grant.operations.is_empty());
     Ok(aliases)
 }
-fn id(s: &str) -> bool {
+pub(crate) fn id(s: &str) -> bool {
     s.len() <= 128
         && !s.is_empty()
         && !s.starts_with('-')
@@ -664,7 +723,7 @@ fn driver_attachment(node: Node) -> Result<DriverAttachment> {
         return Err("invalid platform peer selection".into());
     }
     Ok(DriverAttachment { aimdk, aimdk_frame_bytes, aimdk_peer_uid,
-        vm: vm.into(), alias: alias.into(), socket_contract, sandbox: path(attr(node, "sandbox")?)?,
+        vm: vm.into(), readers: Vec::new(), alias: alias.into(), socket_contract, sandbox: path(attr(node, "sandbox")?)?,
         identity, memory_bytes, pids, cpu_micros, request_millis, request_bytes, response_bytes,
     })
 }
@@ -807,11 +866,11 @@ pub fn deployment(s: &str) -> Result<Deployment> {
         return Err("invalid deployment ID".into());
     }
     let mut processes = Vec::new();
+    let mut lockfile = None;
     let mut drivers = Vec::new();
     let mut dds_links = Vec::new();
     let mut dds_endpoints = BTreeSet::new();
     let mut supervisor = None;
-    let mut hardware = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for node in root.children().filter(Node::is_element) {
         if crate::dds_link::is_forbidden_legacy_tag(node.tag_name().name())
@@ -820,6 +879,12 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 .any(|a| crate::dds_link::is_forbidden_legacy_attr(a.name()))
         {
             return Err(crate::dds_link::LEGACY_ROS_BYPASS_REFUSED.into());
+        }
+        if node.tag_name().name() == "lockfile" {
+            if lockfile.replace(offline::Lockfile::parse(node)?).is_some() {
+                return Err("duplicate deployment lockfile".into());
+            }
+            continue;
         }
         if node.tag_name().name() == "dds-link" {
             if dds_links.len() >= 128 {
@@ -898,7 +963,6 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 || !id(name)
                 || !id(key)
                 || !ids.insert(name)
-                || !hardware.insert(key)
                 || !matches!(kind, "shared-library" | "executable")
                 || digest.len() != 64
                 || !digest
@@ -907,7 +971,7 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 || version.len() > 128
                 || !version.bytes().all(|b| b.is_ascii_graphic())
             {
-                return Err("invalid driver or conflicting hardware owner".into());
+                return Err("invalid driver".into());
             }
             let mut children = node.children().filter(Node::is_element);
             let attachment = children.next().map(driver_attachment).transpose()?;
@@ -1151,33 +1215,69 @@ pub fn deployment(s: &str) -> Result<Deployment> {
             return Err(format!("dds-link {:?} references unknown VM {:?}", link.id, link.vm));
         }
     }
+    validate_attachments(&processes, &drivers)?;
+    Ok(Deployment {
+        id: name.into(),
+        lockfile,
+        processes,
+        drivers,
+        dds_links,
+        supervisor,
+    })
+}
+
+impl Deployment {
+    pub fn bind_driver_readers(&mut self, closure: &offline::Closure) -> Result<()> {
+        for driver in &mut self.drivers {
+            let Some(attachment) = &mut driver.attachment else { continue };
+            let clients = closure.clients.iter().filter(|c| c.driver == driver.id);
+            if clients.clone().next().is_some() && !clients.clone().any(|c| c.vm == attachment.vm) {
+                return Err("driver client not approved".into());
+            }
+            attachment.readers = clients.filter(|c| c.vm != attachment.vm).map(|c| c.vm.clone()).collect();
+        }
+        validate_attachments(&self.processes, &self.drivers)
+    }
+}
+
+fn validate_attachments(processes: &[Process], drivers: &[DriverArtifact]) -> Result<()> {
     let mut uids = processes.iter().filter_map(|p| p.identity.map(|(uid, _)| uid)).collect::<BTreeSet<_>>();
     let mut gids = processes.iter().filter_map(|p| p.identity.map(|(_, gid)| gid)).collect::<BTreeSet<_>>();
     let mut routes = BTreeSet::new();
     let mut sandboxes = Vec::<(&str, &Path)>::new();
     let mut reservations = BTreeMap::<&str, u64>::new();
     for attachment in drivers.iter().filter_map(|driver| driver.attachment.as_ref()) {
-        let vm = processes.iter().find(|p| p.id == attachment.vm)
-            .ok_or("driver attachment requires an existing VM")?;
-        if attachment.aimdk.is_some_and(|r| !r.selected_in(vm)) {
-            return Err("platform attachment release differs from the VM selection".into());
-        }
         if !uids.insert(attachment.identity.0) || !gids.insert(attachment.identity.1) {
             return Err("each VM and driver requires distinct host identities".into());
         }
-        if !routes.insert((&attachment.vm, &attachment.alias)) {
-            return Err("duplicate driver attachment alias in one VM".into());
+        if attachment.shared() && attachment.aimdk.is_some() {
+            return Err("only read-only buffer attachments may be shared".into());
         }
-        if sandboxes.iter().any(|&(target, path)| target == vm.id &&
-            (path.starts_with(&attachment.sandbox) || attachment.sandbox.starts_with(path))) {
-            return Err("drivers attached to the same VM require disjoint sandboxes".into());
-        }
-        sandboxes.push((&vm.id, &attachment.sandbox));
         let (vm_bytes, provider_bytes) = attachment.buffer_bytes();
-        let total = reservations.entry(&vm.id).or_default();
-        *total = total.checked_add(vm_bytes).ok_or("driver reservation overflow")?;
-        if *total > vm.driver_budget_bytes || provider_bytes > attachment.memory_bytes {
-            return Err("attachment message buffers exceed the aggregate VM or individual provider memory budget".into());
+        let provider_total = provider_bytes.checked_mul(attachment.clients().count() as u64)
+            .ok_or("driver reservation overflow")?;
+        for client in attachment.clients() {
+            let vm = processes.iter().find(|p| p.id == client)
+                .ok_or("driver attachment requires an existing VM")?;
+            if attachment.shared() && (vm.crash_restart || vm.boot_start) {
+                return Err("shared driver clients require a coordinated operator start".into());
+            }
+            if attachment.aimdk.is_some_and(|r| !r.selected_in(vm)) {
+                return Err("platform attachment release differs from the VM selection".into());
+            }
+            if !routes.insert((client, &attachment.alias)) {
+                return Err("duplicate driver attachment alias in one VM".into());
+            }
+            if sandboxes.iter().any(|&(target, path)| target == vm.id &&
+                (path.starts_with(&attachment.sandbox) || attachment.sandbox.starts_with(path))) {
+                return Err("drivers attached to the same VM require disjoint sandboxes".into());
+            }
+            sandboxes.push((&vm.id, &attachment.sandbox));
+            let total = reservations.entry(&vm.id).or_default();
+            *total = total.checked_add(vm_bytes).ok_or("driver reservation overflow")?;
+            if *total > vm.driver_budget_bytes || provider_total > attachment.memory_bytes {
+                return Err("attachment message buffers exceed the aggregate VM or individual provider memory budget".into());
+            }
         }
     }
     // Check after collecting every VM and driver identity so the result is
@@ -1193,13 +1293,11 @@ pub fn deployment(s: &str) -> Result<Deployment> {
             }
         }
     }
-    Ok(Deployment {
-        id: name.into(),
-        processes,
-        drivers,
-        dds_links,
-        supervisor,
-    })
+    let mut hardware = BTreeSet::new();
+    if drivers.iter().any(|driver| !hardware.insert(&driver.hardware_id)) {
+        return Err("driver hardware owner conflict".into());
+    }
+    Ok(())
 }
 pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
     let d = document(s)?;
@@ -1276,6 +1374,13 @@ pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
                 Permission::local(kind, alias, op).ok_or("invalid local resource or operation")?;
                 (format!("local/{kind}/{alias}/{op}"), attr(n, "access")?)
             }
+            #[cfg(feature = "scenario-isolated")]
+            "communication-resource" => {
+                attributes(n, "communication-resource", &["type", "alias", "operation", "access"])?;
+                let (kind, alias, op) = (attr(n, "type")?, attr(n, "alias")?, attr(n, "operation")?);
+                Permission::communication(kind, alias, op).ok_or("invalid communication resource or operation")?;
+                (format!("communication/{kind}/{alias}/{op}"), attr(n, "access")?)
+            }
             "scene-resource" => {
                 attributes(n, "scene-resource", &["type", "alias", "target", "binding", "operation", "access"])?;
                 let (kind, alias, target, binding, op) = (attr(n, "type")?, attr(n, "alias")?, attr(n, "target")?, attr(n, "binding")?, attr(n, "operation")?);
@@ -1315,6 +1420,34 @@ pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
     reviewed_grants(&grants)?;
     Ok(grants)
 }
+
+#[cfg(test)]
+mod scenario_communication_tests {
+    use super::*;
+    #[test]
+    fn communication_recommendations_are_feature_scoped_and_explicit() {
+        let xml = r#"<recommendations><communication-resource type="topic" alias="ready-ack" operation="topic.publish" access="allow"/><communication-resource type="topic" alias="ready-ack" operation="topic.open" access="deny"/></recommendations>"#;
+        assert!(Permission::from_key("scene/topic/ready-ack/ready-ack/native-communication/topic.publish").is_none());
+        #[cfg(feature = "scenario-isolated")]
+        {
+            let rights = recommendations(xml).unwrap();
+            assert!(validate_communication_scope(&rights, true).is_ok());
+            assert!(validate_communication_scope(&rights, false).is_err());
+            assert_eq!(rights.get("communication/topic/ready-ack/topic.publish"), Some(&true));
+            assert_eq!(rights.get("communication/topic/ready-ack/topic.open"), Some(&false));
+            let grants = reviewed_grants(&rights).unwrap();
+            assert_eq!(grants["ready-ack"].binding, "native-communication");
+            assert_eq!(grants["ready-ack"].operations, ["topic.publish"]);
+            assert!(recommendations(&xml.replace("topic.publish", "driver.submit")).is_err());
+            assert!(known_interface("communication.profile.describe"));
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        {
+            assert!(recommendations(xml).is_err());
+            assert!(!known_interface("communication.profile.describe"));
+        }
+    }
+}
 /// Resolve each component relative to a pinned directory descriptor. Symlinks
 /// never acquire access outside the submitted bundle, even during replacement.
 pub fn local_file(root: &File, relative: &Path) -> Result<File> {
@@ -1324,18 +1457,8 @@ pub fn local_file(root: &File, relative: &Path) -> Result<File> {
         let Component::Normal(part) = component else {
             return Err("invalid bundle path".into());
         };
-        let part = CString::new(part.as_bytes()).map_err(|e| e.to_string())?;
         let last = parts.peek().is_none();
-        let mut flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_PATH;
-        if !last {
-            flags |= libc::O_DIRECTORY;
-        }
-        // The directory remains open during the syscall and the result has one owner.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), part.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let next = unsafe { File::from_raw_fd(fd) };
+        let next = pin_path_at(Some(&directory), Path::new(part), !last)?;
         if last {
             return reopen_regular(next, u64::MAX);
         }

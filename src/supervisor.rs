@@ -95,10 +95,74 @@ pub struct Launch {
     /// Owned through reaping. Never pass a bare fd supplied by the manifest.
     pub attestation: Option<File>,
 }
+/// Snapshot from the actual isolated supervisor after signed provider bootstrap.
+pub struct SimulationDriverObservation {
+    pub id: String, pub version: String, pub sha256: String, pub signer_sha256: String,
+    pub hardware_id: String, pub pid: u32, pub uid: u32, pub gid: u32, pub start_ticks: u64,
+    pub cgroup_device: u64, pub cgroup_inode: u64, pub session: [u8; 16], pub contract: [u8; 32],
+    #[cfg(feature = "scenario-isolated")]
+    pub lease: Option<File>,
+}
+/// Kernel-observed identity for the pinned, dedicated SROS worker.
+#[cfg(feature = "scenario-isolated")]
+#[derive(Clone)]
+pub struct SimulationDdsObservation {
+    pub session: [u8; 16], pub pid: u32, pub start_ticks: u64,
+    pub cgroup_device: u64, pub cgroup_inode: u64, pub netns_device: u64, pub netns_inode: u64,
+    pub worker_sha256: String,
+}
+#[cfg(feature = "scenario-isolated")]
+pub struct SimulationDdsOperation {
+    pub topic: String, pub action: String, pub result: String, pub count: u64,
+    pub first_ns: u64, pub last_ns: u64, pub first_payload: Option<String>, pub last_payload: Option<String>,
+    pub payload_chain: Option<String>,
+}
+#[cfg(feature = "scenario-isolated")]
+pub struct SimulationDdsHooks<'a> {
+    pub prepared: &'a PreparedDds,
+    pub active: &'a mut dyn FnMut(&SimulationDdsObservation) -> Result<u64>,
+    pub terminal: &'a mut dyn FnMut(Option<u8>, Option<u8>, &str, &[SimulationDdsOperation]) -> Result<()>,
+}
+#[cfg(not(feature = "scenario-isolated"))]
+pub struct SimulationDdsHooks<'a> { _unused: std::marker::PhantomData<&'a ()> }
+/// All material is admitted and sealed before any scenario child is created.
+#[cfg(feature = "scenario-isolated")]
+pub struct PreparedDds {
+    pub(crate) case_id: String,
+    pub(crate) authorization: crate::simulation_dds::Dds,
+    pub(crate) worker: crate::scenario_worker::Worker,
+    pub(crate) profile: crate::scenario_profile::Profile,
+    pub(crate) credentials: crate::simulation_dds::CredentialSnapshot,
+}
+#[cfg(feature = "scenario-isolated")]
+pub fn prepare_simulation_dds(case_id: &str, dds: &crate::simulation_dds::Dds, template: &FrozenFile,
+    template_sha: &str, generation: u64, bundle: &Path) -> Result<PreparedDds> {
+    if !matches!(case_id, "deployment" | "permission-denial" | "message-surge" | "navigation-operation") {
+        return Err("invalid prepared DDS scenario".into());
+    }
+    dds.revalidate()?;
+    let worker = crate::scenario_worker::Worker::admit(bundle)?;
+    let profile = crate::scenario_profile::Profile::compile(template, template_sha, dds.evidence.domain, generation, bundle)?;
+    let credentials = dds.snapshot()?;
+    dds.revalidate()?;
+    Ok(PreparedDds { case_id: case_id.into(), authorization: dds.clone(), worker, profile, credentials })
+}
+#[cfg(feature = "scenario-isolated")]
+impl SimulationDriverObservation {
+    pub fn publish_lease(&self, record: &str) -> Result<()> {
+        crate::scenario_driver_leases::publish(self.lease.as_ref().ok_or("simulation driver lease missing")?, record)
+    }
+}
 struct RunningDriver {
     observation: Option<std::io::PipeReader>,
     child: Option<Child>,
     pidfd: Option<File>,
+    clients: std::collections::BTreeSet<String>,
+    hardware: Option<File>,
+    #[cfg(feature = "scenario-isolated")]
+    session: [u8; 16],
+    #[cfg(feature = "scenario-isolated")]
+    lease: Option<crate::scenario_driver_leases::Lease>,
     ended: Option<Instant>,
     output: DiagnosticBudget,
 }
@@ -114,16 +178,32 @@ struct Running {
     output: DiagnosticBudget,
     started: bool,
     drivers: Vec<RunningDriver>,
+    guest_observation: Option<crate::guest_observation::Observer>,
+    #[cfg(feature = "scenario-isolated")]
+    diagnostic: Option<crate::scenario_crash::Observer>,
+    #[cfg(feature = "scenario-isolated")]
+    crash_seen: bool,
 }
 struct Session<'a> {
-    scratch: Option<&'a Path>,
+    scratch: &'a Path,
     hierarchy: Hierarchy,
     launches: &'a [Launch],
     slots: Vec<Running>,
     events: &'a Events,
     journal: Option<&'a mut crate::state::Journal>,
+    transaction: &'a mut crate::state::deployment::Transaction,
     driver_groups: Vec<std::ops::Range<usize>>,
+    pending: std::collections::BTreeMap<String, Vec<(usize, usize, crate::driver::Bootstrap)>>,
     roots: Vec<std::sync::Arc<crate::workload_fs::Root>>,
+    receipt: Option<&'a mut crate::receipt::Receipt>,
+    guest_template: Option<Vec<u8>>,
+    simulation: bool,
+    #[cfg(feature = "scenario-isolated")]
+    crash: bool,
+    #[cfg(feature = "scenario-isolated")]
+    scene: Option<crate::scenario_session::Session<'a>>,
+    #[cfg(feature = "scenario-isolated")]
+    scene_group: Option<usize>,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -197,6 +277,9 @@ pub fn retained(file: File) -> Result<File> {
 /// Copy one sealed admission fd into the unshared root before its read-only
 /// remount. This function runs after fork and uses only fixed storage and syscalls.
 unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> std::io::Result<()> {
+    copy_frozen(module, name, uid, gid, 0o400, crate::manifest::libraries::MAX_IMAGE_BYTES)
+}
+pub(crate) unsafe fn copy_frozen(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32, mode: u32, limit: u64) -> std::io::Result<()> {
     let fail = std::io::Error::last_os_error;
     let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     let seals = libc::fcntl(module, libc::F_GET_SEALS);
@@ -229,7 +312,7 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
             break;
         }
         offset += n as i64;
-        if offset as u64 > crate::manifest::libraries::MAX_IMAGE_BYTES {
+        if offset as u64 > limit {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         let mut done = 0usize;
@@ -252,7 +335,7 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
     // image to the final guest identity and exact read-only mode rather
     // than depending on the caller's mask or world-readable access.
     // The private mount is made read-only before credentials are dropped.
-    if libc::fchown(target, uid, gid) != 0 || libc::fchmod(target, 0o400) != 0 {
+    if libc::fchown(target, uid, gid) != 0 || libc::fchmod(target, mode) != 0 {
         return Err(fail());
     }
     if libc::close(target) != 0 {
@@ -260,7 +343,8 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
     }
     Ok(())
 }
-fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: Option<&crate::workload_fs::DiskRoot>, launch: &Launch, enrollment: File, extra: &[String], inherited: &[i32]) -> Result<(Child, File)> {
+fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: &crate::workload_fs::DiskRoot, launch: &Launch, enrollment: File, extra: &[String], inherited: &[i32],
+    scene: Option<(i32, i32)>) -> Result<(Child, File)> {
     use std::os::unix::fs::FileExt;
     let enrollment = retained(enrollment)?;
     let join = enrollment.as_raw_fd();
@@ -268,7 +352,7 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: O
         return Err("incomplete private Wasm image set".into());
     }
     crate::manifest::libraries::image_budget(&launch.module.0, &launch.libraries)?;
-    let target = disk.ok_or("missing private disk root")?.target.clone();
+    let target = disk.target.clone();
     let attest = launch.attestation.is_some();
     let private_workspace = launch.private_workspace;
     let staged = |index| std::ffi::CString::new(image_path(&launch.process, index).trim_start_matches('/'))
@@ -331,9 +415,12 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: O
                 }
             }
             stage(b"namespace ");
+            let net = if let Some((namespace, _)) = scene {
+                if libc::setns(namespace, libc::CLONE_NEWNET) != 0 { return Err(fail()); }
+                0
+            } else { libc::CLONE_NEWNET };
             if libc::unshare(
-                libc::CLONE_NEWNET
-                    | libc::CLONE_NEWIPC
+                net | libc::CLONE_NEWIPC
                     | libc::CLONE_NEWUTS
                     | libc::CLONE_NEWCGROUP
                     | libc::CLONE_NEWNS,
@@ -391,6 +478,9 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: O
             for (image, name) in &image_files {
                 copy_image(*image, name, uid, gid)?;
             }
+            if let Some((_, profile)) = scene {
+                copy_frozen(profile, c"run/wros/profile/worker.bin", uid, gid, 0o400, 16 * 1024 * 1024)?;
+            }
             if libc::mount(
                 std::ptr::null(),
                 point.as_ptr(),
@@ -406,7 +496,11 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: O
                 return Err(fail());
             }
             stage(b"identity ");
-            finish_child((uid, gid), parent, crate::containment::Role::Vm)?;
+            #[cfg(feature = "scenario-isolated")]
+            let role = if scene.is_some() { crate::containment::Role::ScenarioVm } else { crate::containment::Role::Vm };
+            #[cfg(not(feature = "scenario-isolated"))]
+            let role = crate::containment::Role::Vm;
+            finish_child((uid, gid), parent, role)?;
             stage(b"exec");
             for fd in inherited.iter().copied().chain(script) {
                 if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
@@ -424,6 +518,7 @@ fn spawn(runtime: &File, root: std::sync::Arc<crate::workload_fs::Root>, disk: O
     }
     result
 }
+
 
 /// Common allocation-free restrictions installed in the child before exec.
 /// The child has already enrolled in its cgroup and entered its namespaces.
@@ -577,6 +672,9 @@ impl Session<'_> {
     fn start(&mut self, index: usize, runtime: &File) -> Result<()> {
         self.check_start()?;
         let slot = &mut self.slots[index];
+        if slot.started {
+            self.transaction.revalidate()?;
+        }
         let generation = if !slot.started {
             slot.state.operator_start()
         } else {
@@ -596,15 +694,51 @@ impl Session<'_> {
         let enrollment = self.hierarchy.children[index].enrollment()?;
         self.check_start()?;
         let launch = &self.launches[index];
-        let parent = self.scratch.ok_or("supervised execution requires private disk scratch")?;
+        let parent = self.scratch;
         self.slots[index].disk = Some(crate::workload_fs::DiskRoot::create(parent)?);
         let mut bootstraps = Vec::with_capacity(launch.drivers.len());
         let mut arguments = Vec::new();
         let mut inherited: Vec<_> = launch.attestation.iter().map(AsRawFd::as_raw_fd).collect();
-        for (driver, group) in launch.drivers.iter().zip(self.driver_groups[index].clone()) {
+        #[cfg(not(feature = "scenario-isolated"))]
+        let scene_setup = None;
+        #[cfg(feature = "scenario-isolated")]
+        let scene_setup = if let Some(scene) = &mut self.scene {
+            if index != 0 { return Err("simulation SROS scene is bound to exactly one VM".into()); }
+            let group = self.hierarchy.children.get(self.scene_group.ok_or("simulation worker cgroup missing")?).ok_or("simulation worker cgroup missing")?;
+            group.drain()?;
+            scene.start_worker(group.enrollment()?)?;
+            let (scene_args, scene_fds, setup) = scene.runtime_arguments(launch)?;
+            arguments.extend(scene_args);
+            inherited.extend(scene_fds);
+            Some(setup)
+        } else { None };
+        if let Some(readers) = self.pending.remove(&launch.process.id) {
+            for (owner, route, bootstrap) in readers {
+                let driver = &self.launches[owner].drivers[route];
+                self.transaction.check_driver(&driver.artifact, &launch.process.id)?;
+                let (args, fds) = bootstrap.vm_arguments(driver, &launch.process.id);
+                arguments.extend(args);
+                inherited.extend(fds);
+                bootstraps.push((&driver.artifact, bootstrap));
+            }
+        }
+        for (route, (driver, group)) in launch.drivers.iter().zip(self.driver_groups[index].clone()).enumerate() {
             self.check_start()?;
+            let attachment = driver.artifact.attachment.as_ref().ok_or("missing driver attachment")?;
+            if !attachment.serves(&launch.process.id) {
+                return Err("driver client not approved".into());
+            }
+            for client in attachment.clients() {
+                if !self.launches[index..].iter().any(|l| l.process.id == client) {
+                    return Err("shared driver requires all approved clients at launch".into());
+                }
+                self.transaction.check_driver(&driver.artifact, client)?;
+            }
             let group = &self.hierarchy.children[group];
             group.drain()?;
+            #[cfg(feature = "scenario-isolated")]
+            let lease = if self.simulation { Some(crate::scenario_driver_leases::Lease::acquire(&driver.artifact.hardware_id, group.events_file()?)?) } else { None };
+            let hardware = crate::ownership::claim_driver(&driver.artifact.hardware_id)?;
             let (observation, signal) = if launch.attestation.is_some() {
                 let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
                 if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
@@ -618,7 +752,12 @@ impl Session<'_> {
             self.slots[index].drivers.push(RunningDriver {
                 observation,
                 child: Some(provider), pidfd: Some(provider_pidfd), ended: None,
+                clients: attachment.clients().map(str::to_owned).collect(), hardware: Some(hardware),
                 output: DiagnosticBudget::default(),
+                #[cfg(feature = "scenario-isolated")]
+                session: bootstrap.session(),
+                #[cfg(feature = "scenario-isolated")]
+                lease,
             });
             self.events.send(format!(
                 "INFO Driver {:?} passed launch signature policy {:?}; PID {} in its dedicated cgroup",
@@ -628,18 +767,48 @@ impl Session<'_> {
             self.events.send(format!("INFO VM {:?} attaching reviewed driver {:?}", launch.process.id, driver.artifact.id));
             arguments.extend(route_args);
             inherited.extend(route_fds);
-            bootstraps.push(bootstrap);
+            for client in attachment.clients().filter(|&id| id != launch.process.id) {
+                self.pending.entry(client.to_owned()).or_default().push((index, route, bootstrap.additional_reader()?));
+            }
+            bootstraps.push((&driver.artifact, bootstrap));
         }
         self.check_start()?;
-        let (child, pidfd) = spawn(runtime, self.roots[index].clone(), self.slots[index].disk.as_ref(), launch, enrollment, &arguments, &inherited)?;
+        let (guest_observer, guest_writer) = if index == 0 && !launch.process.crash_restart {
+            match self.guest_template.as_ref() {
+                Some(expected) => { let (observer, writer) = crate::guest_observation::Observer::pair(expected.clone())?; (Some(observer), Some(writer)) },
+                None => (None, None),
+            }
+        } else { (None, None) };
+        if let Some(writer) = &guest_writer {
+            arguments.extend(["--guest-execution-fd".into(), writer.as_raw_fd().to_string()]);
+            inherited.push(writer.as_raw_fd());
+        }
+        #[cfg(feature = "scenario-isolated")]
+        let (diagnostic, diagnostic_writer) = if self.crash {
+            let (uid, gid) = launch.process.identity.ok_or("simulation VM identity missing")?;
+            let (reader, writer) = crate::scenario_crash::Observer::pair(uid, gid)?;
+            arguments.extend(["--diagnostic-control-fd".into(), writer.as_raw_fd().to_string()]);
+            inherited.push(writer.as_raw_fd());
+            (Some(reader), Some(writer))
+        } else { (None, None) };
+        let (child, pidfd) = spawn(runtime, self.roots[index].clone(), self.slots[index].disk.as_ref().ok_or("missing private disk root")?, launch, enrollment, &arguments, &inherited, scene_setup)?;
+        drop(guest_writer);
+        #[cfg(feature = "scenario-isolated")]
+        drop(diagnostic_writer);
         let child_id = child.id();
         self.slots[index].child = Some(child);
         self.slots[index].pidfd = Some(pidfd);
-        for (driver, bootstrap) in launch.drivers.iter().zip(bootstraps) {
+        self.slots[index].guest_observation = guest_observer;
+        #[cfg(feature = "scenario-isolated")]
+        { self.slots[index].diagnostic = diagnostic; self.slots[index].crash_seen = false; }
+        for (driver, bootstrap) in bootstraps {
             self.check_start()?;
-            bootstrap.deliver(self.slots[index].child.as_ref().unwrap(), launch.process.identity.unwrap())?;
-            self.events.send(format!("INFO Driver {:?} bootstrap delivered for authenticated TLS", driver.artifact.id));
+            self.transaction.check_driver(driver, &launch.process.id)?;
+            bootstrap.deliver(self.slots[index].child.as_ref().unwrap(), launch.process.identity.unwrap(), self.simulation)?;
+            self.events.send(format!("INFO Driver {:?} bootstrap delivered for authenticated TLS to VM {:?}", driver.id, launch.process.id));
         }
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(scene) = &mut self.scene { scene.runtime_started(child_id)?; }
         self.events.send(format!(
             "INFO VM {:?} generation {} started with PID {}, no motion authority",
             launch.process.id, generation, child_id
@@ -649,6 +818,87 @@ impl Session<'_> {
         slot.started = true;
         slot.next = None;
         slot.output = DiagnosticBudget::default();
+        Ok(())
+    }
+
+    #[cfg(feature = "scenario-isolated")]
+    fn simulation_drivers(&self, index: usize) -> Result<Vec<SimulationDriverObservation>> {
+        let launch = &self.launches[index];
+        let slot = &self.slots[index];
+        if !self.simulation || slot.drivers.len() != launch.drivers.len() {
+            return Err("simulation driver supervision is incomplete".into());
+        }
+        let mut observations = Vec::with_capacity(launch.drivers.len());
+        for ((driver, running), group) in launch.drivers.iter().zip(&slot.drivers).zip(self.driver_groups[index].clone()) {
+            if driver.admission.verdict() != crate::verdict::Signature::Verified {
+                return Err("simulation driver signature is not verified".into());
+            }
+            running.lease.as_ref().ok_or("simulation driver lease missing")?.check_guardian()?;
+            let pid = running.child.as_ref().ok_or("simulation driver already exited")?.id();
+            let pidfd = running.pidfd.as_ref().ok_or("simulation driver pidfd unavailable")?;
+            let live = || {
+                let mut item = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                unsafe { libc::poll(&mut item, 1, 0) == 0 }
+            };
+            if !live() { return Err("simulation driver already exited".into()); }
+            let ticks = simulation_process_start(pid)?;
+            let cgroup = self.hierarchy.children[group].observed_member(pid)?;
+            let attachment = driver.artifact.attachment.as_ref().ok_or("simulation driver attachment missing")?;
+            let peer = crate::attachment::Peer::pin(crate::attachment::Credentials {
+                pid, uid: attachment.identity.0, gid: attachment.identity.1,
+            })?;
+            if !peer.live() || !live() || simulation_process_start(pid)? != ticks ||
+                self.hierarchy.children[group].observed_member(pid)? != cgroup {
+                return Err("simulation driver identity changed during observation".into());
+            }
+            observations.push(SimulationDriverObservation {
+                id: driver.artifact.id.clone(), version: driver.artifact.vendor_version.clone(),
+                sha256: driver.artifact.digest.clone(), signer_sha256: driver.admission.signer_sha256().into(),
+                hardware_id: driver.artifact.hardware_id.clone(), pid, uid: attachment.identity.0, gid: attachment.identity.1,
+                start_ticks: ticks, cgroup_device: cgroup.0, cgroup_inode: cgroup.1,
+                session: running.session, contract: attachment.socket_contract,
+                lease: Some(running.lease.as_ref().ok_or("simulation driver lease missing")?.clone_for_observation()?),
+            });
+        }
+        Ok(observations)
+    }
+
+    fn release_drivers(&mut self, vm: &str, success: bool) -> Result<()> {
+        let deadline = Instant::now() + LEGACY_DRIVER_LOSS_GRACE;
+        for (owner, slot) in self.slots.iter_mut().enumerate() {
+            for ((driver, provider), group) in slot.drivers.iter_mut()
+                .zip(&self.launches[owner].drivers).zip(self.driver_groups[owner].clone()) {
+                if !driver.clients.remove(vm) { continue; }
+                let id = &provider.artifact.id;
+                self.events.send(format!("INFO Driver {id:?} detached VM {vm:?}, remaining clients {}", driver.clients.len()));
+                if !driver.clients.is_empty() { continue; }
+                if success {
+                    // RELEASE can precede the provider's final diagnostics.
+                    finish_driver(driver, id, slot.generation, self.events, deadline)?;
+                }
+                self.hierarchy.children[group].drain()?;
+                #[cfg(feature = "scenario-isolated")]
+                if let Some(mut lease) = driver.lease.take() { lease.drained()?; }
+                if let Some(mut child) = driver.child.take() {
+                    child.wait().map_err(|e| e.to_string())?;
+                    output(&mut child, "Driver", id, slot.generation, &mut driver.output, self.events);
+                    driver.pidfd = None;
+                }
+                if success {
+                    if let Some(mut reader) = driver.observation.take() {
+                        let mut mark = [0; 1];
+                        if reader.read_exact(&mut mark).is_err() || mark != *b"R" {
+                            return Err(format!("driver {id:?} exited without a validated observation"));
+                        }
+                        self.events.send(format!("INFO Driver {id:?} delivered a validated observation"));
+                    }
+                }
+                driver.hardware.take();
+            }
+            if slot.drivers.iter().all(|driver| driver.clients.is_empty()) {
+                slot.drivers.clear();
+            }
+        }
         Ok(())
     }
 
@@ -683,6 +933,7 @@ impl Session<'_> {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() {
                     slot.child = None;
                     slot.pidfd = None;
+                    slot.guest_observation = None;
                 } else {
                     all_reaped = false;
                 }
@@ -716,6 +967,12 @@ impl Session<'_> {
         if !self.wait_for_shutdown(Instant::now() + STOP_SETTLE, true)? {
             return Err("deployment cgroup or direct children did not settle; supervisor intervention required".into());
         }
+        #[cfg(feature = "scenario-isolated")]
+        for slot in &mut self.slots {
+            for driver in &mut slot.drivers {
+                if let Some(mut lease) = driver.lease.take() { lease.drained()?; }
+            }
+        }
         killed
     }
 
@@ -738,18 +995,25 @@ impl Session<'_> {
     }
 }
 
-pub fn run(runtime: &Path, cgroup: &Path, deployment: &str, launches: &[Launch]) -> Result<()> {
-    run_with_state(runtime, cgroup, deployment, launches, None)
+#[cfg(feature = "scenario-isolated")]
+fn simulation_process_start(pid: u32) -> Result<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| "simulation driver status unavailable")?;
+    let fields: Vec<_> = status.rsplit_once(')').ok_or("invalid simulation driver status")?.1.split_ascii_whitespace().collect();
+    if fields.first().is_none_or(|state| *state == "Z" || *state == "X") { return Err("simulation driver is not active".into()); }
+    fields.get(19).ok_or("missing driver start time")?.parse().map_err(|_| "invalid driver start time".into())
 }
-pub fn run_with_state(
-    runtime: &Path,
-    cgroup: &Path,
-    deployment: &str,
-    launches: &[Launch],
-    journal: Option<&mut crate::state::Journal>,
-) -> Result<()> {
-    let identities = reserve(cgroup, deployment, launches)?;
-    run_reserved(runtime, cgroup, deployment, launches, journal, &identities)
+
+#[cfg(feature = "scenario-isolated")]
+fn observe_diagnostic(observer: &mut Option<crate::scenario_crash::Observer>, seen: &mut bool, pid: u32,
+    identity: Option<(u32, u32)>, sink: &mut Option<&mut dyn FnMut(u32, &str) -> Result<()>>) -> Result<()> {
+    if let Some(observer) = observer {
+        let (uid, gid) = identity.ok_or("simulation diagnostic identity missing")?;
+        if let Some(record) = observer.poll(pid, uid, gid)? {
+            sink.as_deref_mut().ok_or("simulation diagnostic sink missing")?(record.pid, &record.native_record)?;
+            *seen = true;
+        }
+    }
+    Ok(())
 }
 
 fn identities(launches: &[Launch]) -> Result<Vec<(u32, u32)>> {
@@ -766,43 +1030,82 @@ fn identities(launches: &[Launch]) -> Result<Vec<(u32, u32)>> {
 pub fn reserve(cgroup: &Path, deployment: &str, launches: &[Launch]) -> Result<crate::ownership::Reservations> {
     crate::ownership::claim_ids(cgroup, deployment, &identities(launches)?, &[])
 }
+#[cfg(feature = "scenario-isolated")]
+fn simulation_dds_identities(launches: &[Launch]) -> Result<Vec<(u32, u32)>> {
+    let mut ids = identities(launches)?;
+    if ids.iter().any(|(uid, gid)| *uid == crate::scenario_worker::UID || *gid == crate::scenario_worker::GID) {
+        return Err("simulation DDS identity overlaps another workload".into());
+    }
+    ids.push((crate::scenario_worker::UID, crate::scenario_worker::GID));
+    Ok(ids)
+}
+#[cfg(feature = "scenario-isolated")]
+pub fn validate_simulation_dds_identities(launches: &[Launch]) -> Result<()> {
+    simulation_dds_identities(launches).map(|_| ())
+}
+#[cfg(feature = "scenario-isolated")]
+pub fn reserve_simulation_dds(cgroup: &Path, deployment: &str, launches: &[Launch]) -> Result<crate::ownership::Reservations> {
+    crate::ownership::claim_ids(cgroup, deployment, &simulation_dds_identities(launches)?, &[])
+}
 /// The CLI acquires identities before reclaiming old groups or consuming a
 /// durable start authorization. Retain that same proof through final shutdown;
 /// reacquiring here would either race recovery or conflict with our own locks.
-pub fn run_reserved(
+pub fn run_reserved_observing(
     runtime: &Path,
+    scratch: &Path,
     cgroup: &Path,
     deployment: &str,
     launches: &[Launch],
     journal: Option<&mut crate::state::Journal>,
     identities: &crate::ownership::Reservations,
+    receipt: Option<&mut crate::receipt::Receipt>,
+    transaction: &mut crate::state::deployment::Transaction,
 ) -> Result<()> {
-    run_reserved_in(runtime, cgroup, deployment, launches, journal, identities, None)
+    run_reserved_observing_inner(retained(File::open(runtime).map_err(|e| e.to_string())?)?, scratch, cgroup, deployment,
+        launches, journal, identities, transaction, receipt, None, None, None, None, None, None)
 }
 
-/// Keep disk roots inside the same protected scratch used for admission.
-pub fn run_reserved_in(
-    runtime: &Path,
-    cgroup: &Path,
-    deployment: &str,
-    launches: &[Launch],
-    journal: Option<&mut crate::state::Journal>,
-    identities: &crate::ownership::Reservations,
-    scratch: Option<&Path>,
-) -> Result<()> {
-    let pinned = retained(File::open(runtime).map_err(|e|e.to_string())?)?;
-    run_pinned(pinned,cgroup,deployment,launches,journal,identities,scratch)
-}
-
+/// One-click admission pins the exact runtime descriptor before activation.
 pub(crate) fn run_pinned(
     runtime: File, cgroup: &Path, deployment: &str, launches: &[Launch],
-    mut journal: Option<&mut crate::state::Journal>,
-    identities: &crate::ownership::Reservations, scratch: Option<&Path>,
+    identities: &crate::ownership::Reservations, scratch: &Path,
+    transaction: &mut crate::state::deployment::Transaction,
 ) -> Result<()> {
-    let fallback = std::env::temp_dir();
-    let private = crate::workload_fs::DiskRoot::check_parent(scratch.unwrap_or(&fallback))?;
-    let scratch = Some(private.as_path());
-    identities.check_ids(cgroup, deployment, self::identities(launches)?)?;
+    run_reserved_observing_inner(runtime, scratch, cgroup, deployment, launches, None, identities,
+        transaction, None, None, None, None, None, None, None)
+}
+
+/// The isolated simulation adapter observes the native supervisor's real child start.
+#[cfg(feature = "scenario-isolated")]
+pub fn run_reserved_simulation(
+    runtime: &Path, scratch: &Path, cgroup: &Path, deployment: &str, launches: &[Launch],
+    journal: Option<&mut crate::state::Journal>, identities: &crate::ownership::Reservations,
+    transaction: &mut crate::state::deployment::Transaction,
+    receipt: Option<&mut crate::receipt::Receipt>, started: &mut dyn FnMut(u32) -> Result<()>,
+    driver: &mut dyn FnMut(&SimulationDriverObservation) -> Result<()>, running: &mut dyn FnMut() -> Result<()>,
+    crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
+    drained: &mut dyn FnMut(&str) -> Result<()>, dds: Option<SimulationDdsHooks<'_>>,
+) -> Result<()> {
+    run_reserved_observing_inner(retained(File::open(runtime).map_err(|e| e.to_string())?)?, scratch, cgroup, deployment, launches, journal, identities, transaction, receipt, Some(started), Some(driver), Some(running), crash, Some(drained), dds)
+}
+
+fn run_reserved_observing_inner(
+    runtime: File, scratch: &Path, cgroup: &Path, deployment: &str, launches: &[Launch],
+    mut journal: Option<&mut crate::state::Journal>, identities: &crate::ownership::Reservations,
+    transaction: &mut crate::state::deployment::Transaction,
+    mut receipt: Option<&mut crate::receipt::Receipt>, started: Option<&mut dyn FnMut(u32) -> Result<()>>,
+    driver: Option<&mut dyn FnMut(&SimulationDriverObservation) -> Result<()>>, running: Option<&mut dyn FnMut() -> Result<()>>,
+    crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
+    drained: Option<&mut dyn FnMut(&str) -> Result<()>>, dds: Option<SimulationDdsHooks<'_>>,
+) -> Result<()> {
+    transaction.check_activation(deployment)?;
+    let private = crate::workload_fs::DiskRoot::check_parent(scratch)?;
+    let scratch = private.as_path();
+    #[cfg(not(feature = "scenario-isolated"))]
+    let required = self::identities(launches)?;
+    #[cfg(feature = "scenario-isolated")]
+    let required = if dds.is_some() { simulation_dds_identities(launches)? } else { self::identities(launches)? };
+    identities.check_ids(cgroup, deployment, required)?;
     if launches.iter().any(|l| !l.drivers.is_empty())
         && (journal.is_some() || launches.iter().any(|l| l.process.boot_start || l.process.crash_restart))
     {
@@ -820,6 +1123,14 @@ pub(crate) fn run_pinned(
         &events,
         scratch,
         journal.as_deref_mut(),
+        transaction,
+        receipt.as_deref_mut(),
+        started,
+        driver,
+        running,
+        crash,
+        drained,
+        dds,
     );
     let logged = events.finish();
     let result = result.and(logged);
@@ -830,19 +1141,45 @@ pub(crate) fn run_pinned(
     }
     result
 }
-fn supervise(
+fn supervise<'a, 'd: 'a>(
     runtime: File,
     cgroup: &Path,
     deployment: &str,
-    launches: &[Launch],
-    events: &Events,
-    scratch: Option<&Path>,
-    journal: Option<&mut crate::state::Journal>,
+    launches: &'a [Launch],
+    events: &'a Events,
+    scratch: &'a Path,
+    journal: Option<&'a mut crate::state::Journal>,
+    transaction: &'a mut crate::state::deployment::Transaction,
+    receipt: Option<&'a mut crate::receipt::Receipt>,
+    started: Option<&mut dyn FnMut(u32) -> Result<()>>,
+    driver: Option<&mut dyn FnMut(&SimulationDriverObservation) -> Result<()>>,
+    running: Option<&mut dyn FnMut() -> Result<()>>,
+    crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
+    drained: Option<&mut dyn FnMut(&str) -> Result<()>>, dds: Option<SimulationDdsHooks<'d>>,
 ) -> Result<()> {
+    #[cfg(feature = "scenario-isolated")]
+    let (prepared_dds, mut dds_active, mut dds_terminal) = match dds {
+        Some(SimulationDdsHooks { prepared, active, terminal }) => (Some(prepared), Some(active), Some(terminal)),
+        None => (None, None, None),
+    };
+    #[cfg(not(feature = "scenario-isolated"))]
+    let _ = dds;
+    #[cfg(feature = "scenario-isolated")]
+    if prepared_dds.is_some() && (launches.len() != 1 || launches[0].process.crash_restart ||
+        !launches[0].drivers.is_empty() && driver.is_none()) {
+        return Err("the isolated SROS worker requires one observed VM without automatic restart".into());
+    }
+    let guest_template = if launches.len() == 1 && !launches[0].process.crash_restart {
+        let sealed = if running.is_some() { Some(crate::receipt::hash_frozen(&launches[0].module.0)?) }
+            else { receipt.as_ref().and_then(|value| value.main_sha256(&launches[0].process.id)).map(str::to_owned) };
+        sealed.and_then(|hash| crate::guest_observation::template(&runtime, &hash))
+    } else { None };
     let libraries = crate::workload_fs::Libraries::inspect(&runtime)?;
     let roots = launches.iter().map(|launch| {
         let identity = launch.process.identity.ok_or("missing VM identity")?;
-        crate::workload_fs::Root::prepare(&libraries, &launch.arguments, identity, Path::new("/wros-images")).map(std::sync::Arc::new)
+        #[cfg(feature = "scenario-isolated")]
+        if prepared_dds.is_some() { return crate::workload_fs::Root::prepare_scene(&libraries, &launch.arguments, identity).map(std::sync::Arc::new); }
+        crate::workload_fs::Root::prepare(&libraries, &launch.arguments, identity).map(std::sync::Arc::new)
     }).collect::<Result<Vec<_>>>()?;
     let mut workloads = launches.iter().map(|l| Workload::from(&l.process)).collect::<Vec<_>>();
     let mut driver_groups = Vec::with_capacity(launches.len());
@@ -853,6 +1190,11 @@ fn supervise(
         }
         driver_groups.push(first..workloads.len());
     }
+    #[cfg(feature = "scenario-isolated")]
+    let (scene, scene_group) = if let Some(prepared) = prepared_dds {
+        let scene = crate::scenario_session::Session::prepare(prepared, &libraries)?;
+        let group = workloads.len(); workloads.push(Workload::dds_worker()); (Some(scene), Some(group))
+    } else { (None, None) };
     let hierarchy = Hierarchy::create_workloads(cgroup, deployment, &workloads)?;
     for (index, launch) in launches.iter().enumerate() {
         if launch.attestation.is_some() {
@@ -880,6 +1222,11 @@ fn supervise(
                 output: DiagnosticBudget::default(),
                 started: false,
                 drivers: Vec::with_capacity(l.drivers.len()),
+                guest_observation: None,
+                #[cfg(feature = "scenario-isolated")]
+                diagnostic: None,
+                #[cfg(feature = "scenario-isolated")]
+                crash_seen: false,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -890,27 +1237,115 @@ fn supervise(
         slots,
         events,
         journal,
+        transaction,
         driver_groups,
+        pending: std::collections::BTreeMap::new(),
         roots,
+        receipt,
+        guest_template,
+        simulation: started.is_some(),
+        #[cfg(feature = "scenario-isolated")]
+        crash: crash.is_some(),
+        #[cfg(feature = "scenario-isolated")]
+        scene,
+        #[cfg(feature = "scenario-isolated")]
+        scene_group,
     };
-    match monitor(&mut session, launches, &runtime, events) {
+    #[cfg(feature = "scenario-isolated")]
+    let monitored = monitor(&mut session, launches, &runtime, events, started, driver, running, crash, &mut dds_active, &mut dds_terminal);
+    #[cfg(not(feature = "scenario-isolated"))]
+    let monitored = monitor(&mut session, launches, &runtime, events, started, driver, running, crash);
+    let result = match monitored {
         Ok(()) => Ok(()),
-        Err(error) => match session.force_stop() {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(format!("{error}; deployment cleanup failed: {cleanup}")),
+        Err(error) => {
+            #[cfg(feature = "scenario-isolated")]
+            let error = if session.scene.is_some() {
+                match finish_scene(&mut session, "failed", Some(libc::SIGKILL), &mut dds_terminal) {
+                    Ok(()) => error, Err(cleanup) => format!("{error}; simulation audit cleanup failed: {cleanup}"),
+                }
+            } else { error };
+            match session.force_stop() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; deployment cleanup failed: {cleanup}")),
+            }
         },
+    };
+    #[cfg(feature = "scenario-isolated")]
+    let result = if let Some(capture) = drained {
+        let evidence = session.hierarchy.events().and_then(|events| capture(&events));
+        simulation_drain_result(result, evidence)
+    } else { result };
+    #[cfg(not(feature = "scenario-isolated"))]
+    let _ = drained;
+    result
+}
+
+#[cfg(feature = "scenario-isolated")]
+fn simulation_drain_result(supervised: Result<()>, evidence: Result<()>) -> Result<()> {
+    match (supervised, evidence) {
+        (Err(cause), Err(evidence)) => Err(format!("{cause}; simulation cgroup evidence unavailable: {evidence}")),
+        (Err(cause), Ok(())) => Err(cause),
+        (Ok(()), result) => result,
     }
 }
 
-fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, events: &Events) -> Result<()> {
+#[cfg(feature = "scenario-isolated")]
+fn finish_scene(session: &mut Session<'_>, reason: &str, signal_app: Option<i32>,
+    terminal: &mut Option<&mut dyn FnMut(Option<u8>, Option<u8>, &str, &[SimulationDdsOperation]) -> Result<()>>) -> Result<()> {
+    let slot = session.slots.first().ok_or("simulation VM missing")?;
+    let child = slot.child.as_ref().ok_or("simulation VM missing")?;
+    let pidfd = slot.pidfd.as_ref().ok_or("simulation VM pidfd missing")?;
+    let (uid, gid) = session.launches[0].process.identity.ok_or("simulation VM identity missing")?;
+    if let Some(number) = signal_app { signal(pidfd, number); }
+    let mut scene = session.scene.take().ok_or("simulation SROS session missing")?;
+    scene.finish((child.id(), uid, gid, pidfd), reason, terminal.as_deref_mut().ok_or("simulation DDS terminal sink missing")?)
+}
+
+fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, events: &Events,
+    mut started: Option<&mut dyn FnMut(u32) -> Result<()>>,
+    mut driver: Option<&mut dyn FnMut(&SimulationDriverObservation) -> Result<()>>,
+    mut running: Option<&mut dyn FnMut() -> Result<()>>, mut crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
+    #[cfg(feature = "scenario-isolated")] dds_active: &mut Option<&mut dyn FnMut(&SimulationDdsObservation) -> Result<u64>>,
+    #[cfg(feature = "scenario-isolated")] dds_terminal: &mut Option<&mut dyn FnMut(Option<u8>, Option<u8>, &str, &[SimulationDdsOperation]) -> Result<()>>) -> Result<()> {
     for i in 0..launches.len() {
         session.start(i, runtime)?;
+        if let Some(observe) = started.as_deref_mut() {
+            observe(session.slots[i].child.as_ref().ok_or("started VM is unavailable")?.id())?;
+        }
+        #[cfg(feature = "scenario-isolated")]
+        let active = if let Some(scene) = &mut session.scene {
+            let group = session.hierarchy.children.get(session.scene_group.ok_or("simulation worker cgroup missing")?).ok_or("simulation worker cgroup missing")?;
+            Some(scene.activate(group, session.slots[i].child.as_ref().ok_or("started VM is unavailable")?.id(),
+                dds_active.as_deref_mut().ok_or("simulation DDS active sink missing")?)?)
+        } else { None };
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(observe) = driver.as_deref_mut() {
+            for item in session.simulation_drivers(i)? { observe(&item)?; }
+        }
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(active) = active {
+            session.check_start()?;
+            // Recheck every pinned provider and lease after potentially blocking
+            // witness writes and before allowing the application to execute.
+            session.simulation_drivers(i)?;
+            let group = session.hierarchy.children.get(session.scene_group.ok_or("simulation worker cgroup missing")?).ok_or("simulation worker cgroup missing")?;
+            session.scene.as_mut().ok_or("simulation SROS session missing")?.release(group,
+                session.slots[i].child.as_ref().ok_or("started VM is unavailable")?.id(), &active)?;
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        let _ = &mut driver;
     }
+    if !session.pending.is_empty() {
+        return Err("shared driver bootstrap client missing".into());
+    }
+    session.transaction.observe()?;
     loop {
         if STOP.load(Ordering::SeqCst) {
             if let Some(journal) = &mut session.journal {
                 journal.stop(false)?;
             }
+            #[cfg(feature = "scenario-isolated")]
+            if session.scene.is_some() { finish_scene(session, "stopped", Some(libc::SIGTERM), dds_terminal)?; }
             session.shutdown()?;
             events.send(
                 "INFO Operator stop completed; no automatic restart in this invocation".into(),
@@ -921,12 +1356,34 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
             return Ok(());
         }
         if events.failed() {
+            #[cfg(feature = "scenario-isolated")]
+            if session.scene.is_some() { return Err("audit saturation or failure stopped the deployment".into()); }
             session.shutdown()?;
             return Err("audit saturation or failure stopped the deployment".into());
         }
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(scene) = &mut session.scene {
+            let slot = session.slots.first().ok_or("simulation VM missing")?;
+            let child = slot.child.as_ref().ok_or("simulation VM missing")?;
+            let pidfd = slot.pidfd.as_ref().ok_or("simulation VM pidfd missing")?;
+            let (uid, gid) = launches[0].process.identity.ok_or("simulation VM identity missing")?;
+            scene.drain((child.id(), uid, gid, pidfd))?;
+            if crate::scenario_session::child_exited(pidfd, child.id())? {
+                finish_scene(session, "stopped", None, dds_terminal)?;
+            } else if scene.closed() || scene.worker_exited()? {
+                return Err("simulation worker or audit channel ended while the VM remained active".into());
+            }
+        }
         for (i, launch) in launches.iter().enumerate() {
+            #[cfg(feature = "scenario-isolated")]
+            let scene_active = session.scene.is_some();
+            #[cfg(not(feature = "scenario-isolated"))]
+            let scene_active = false;
             let slot = &mut session.slots[i];
+            let mut exited = None;
             for (driver, provider) in slot.drivers.iter_mut().zip(&launch.drivers) {
+                #[cfg(feature = "scenario-isolated")]
+                if let Some(lease) = &driver.lease { lease.check_guardian()?; }
                 if let Some(child) = &mut driver.child {
                     let id = &provider.artifact.id;
                     output(child, "Driver", id, slot.generation, &mut driver.output, events);
@@ -943,8 +1400,15 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                 }
             }
             if let Some(child) = &mut slot.child {
+                #[cfg(feature = "scenario-isolated")]
+                observe_diagnostic(&mut slot.diagnostic, &mut slot.crash_seen, child.id(), launch.process.identity, &mut crash)?;
+                #[cfg(not(feature = "scenario-isolated"))]
+                let _ = &mut crash;
                 output(child, "VM", &launch.process.id, slot.generation, &mut slot.output, events);
-                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                let status = if scene_active { None } else { child.try_wait().map_err(|e| e.to_string())? };
+                if let Some(status) = status {
+                    #[cfg(feature = "scenario-isolated")]
+                    observe_diagnostic(&mut slot.diagnostic, &mut slot.crash_seen, child.id(), launch.process.identity, &mut crash)?;
                     // The observer can only complete RELEASE after its pinned VM
                     // exits. Child::try_wait caches the VM's status. Revisit on
                     // the next pass so cancellation, output and unrelated VMs
@@ -970,33 +1434,11 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                     ));
                     slot.child = None;
                     slot.pidfd = None;
+                    slot.guest_observation = None;
+                    #[cfg(feature = "scenario-isolated")]
+                    { slot.diagnostic = None; }
                     session.hierarchy.children[i].drain()?;
-                    let deadline = Instant::now() + LEGACY_DRIVER_LOSS_GRACE;
-                    for ((driver, provider), group) in slot.drivers.iter_mut().zip(&launch.drivers).zip(session.driver_groups[i].clone()) {
-                        let id = &provider.artifact.id;
-                        if status.success() && driver.child.is_some() {
-                            // A legacy VM can return immediately after sending RELEASE.
-                            // Give the provider a bounded window to close and flush diagnostics.
-                            finish_driver(driver, id, slot.generation, events, deadline)?;
-                        }
-                        session.hierarchy.children[group].drain()?;
-                        if let Some(provider) = &mut driver.child {
-                            let _ = provider.wait().map_err(|e| e.to_string())?;
-                            output(provider, "Driver", id, slot.generation, &mut driver.output, events);
-                        }
-                    }
-                    if status.success() {
-                        for (driver, provider) in slot.drivers.iter_mut().zip(&launch.drivers) {
-                            if let Some(mut reader) = driver.observation.take() {
-                                let mut mark = [0; 1];
-                                if reader.read_exact(&mut mark).is_err() || mark != *b"R" {
-                                    return Err(format!("driver {:?} exited without a validated observation", provider.artifact.id));
-                                }
-                                events.send(format!("INFO Driver {:?} delivered a validated observation", provider.artifact.id));
-                            }
-                        }
-                    }
-                    slot.drivers.clear();
+                    exited = Some(status.success());
                     if status.success() {
                         slot.state.operator_stop();
                     } else {
@@ -1022,12 +1464,28 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                             slot.failed = true;
                         }
                     }
+                } else if let Some(observation) = &mut slot.guest_observation {
+                    match observation.poll() {
+                        crate::guest_observation::Poll::Pending => {},
+                        crate::guest_observation::Poll::Closed => { slot.guest_observation = None; },
+                        crate::guest_observation::Poll::Verified => {
+                            slot.guest_observation = None;
+                            if let Some(receipt) = &mut session.receipt { receipt.emit("running")?; }
+                            #[cfg(feature = "scenario-isolated")]
+                            if !slot.crash_seen { if let Some(observe) = running.as_deref_mut() { observe()?; } }
+                            #[cfg(not(feature = "scenario-isolated"))]
+                            if let Some(observe) = running.as_deref_mut() { observe()?; }
+                        },
+                    }
                 }
             }
-            // A pinned observer must never exit while its VM is still alive.
-            // Other providers retain their existing fail-stop policy.
-            if slot.child.is_some() && slot.drivers.iter().zip(&launch.drivers)
-                .any(|(driver, provider)| driver.ended.is_some_and(|end|
+            if let Some(success) = exited {
+                session.release_drivers(&launch.process.id, success)?;
+            }
+            // A pinned observer must stay alive until the VM exits. A shared
+            // provider can lose its owner while it still serves other clients.
+            if session.slots[i].drivers.iter().zip(&launch.drivers)
+                .any(|(driver, provider)| !driver.clients.is_empty() && driver.ended.is_some_and(|end|
                     pins_observer(provider) || end.elapsed() >= LEGACY_DRIVER_LOSS_GRACE))
             {
                 return Err("driver exited while its VM remained active".into());
@@ -1057,6 +1515,15 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
 #[cfg(test)]
 mod diagnostic_tests {
     use super::DiagnosticBudget;
+
+    #[cfg(feature = "scenario-isolated")]
+    #[test]
+    fn cgroup_evidence_failure_keeps_the_supervisor_error() {
+        let error = super::simulation_drain_result(Err("worker failed".into()), Err("cgroup not drained".into())).unwrap_err();
+        assert!(error.contains("worker failed"));
+        assert!(error.contains("cgroup not drained"));
+        assert!(super::simulation_drain_result(Ok(()), Err("cgroup not drained".into())).is_err());
+    }
 
     #[test]
     fn loss_is_reported_once_on_the_first_omitted_byte() {

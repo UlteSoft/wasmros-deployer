@@ -24,6 +24,10 @@ pub const SEALS: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 pub const READY: &[u8; 10] = b"WROS-READY";
 pub const DELIVERY: &[u8; 8] = b"WROS-FDS";
+#[cfg(feature = "scenario-isolated")]
+const CONFIRMED_DELIVERY: &[u8; 8] = b"WROS-FD2";
+#[cfg(feature = "scenario-isolated")]
+const ACKNOWLEDGED: &[u8; 8] = b"WROS-ACK";
 type Id = [u8; 16];
 
 fn os_error() -> String {
@@ -455,7 +459,27 @@ pub(crate) fn deliver_until(
     until: Option<Instant>,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
+    deliver_inner(courier, endpoint, record, local, remote, until, cancelled, false)
+}
+
+/// Simulation requires the provider to acknowledge the sealed bootstrap.
+#[cfg(feature = "scenario-isolated")]
+pub(crate) fn deliver_confirmed(
+    courier: &File, endpoint: Endpoint, record: File, local: &Peer, remote: &Peer, timeout: Duration,
+) -> Result<()> {
+    if timeout.is_zero() || timeout > Duration::from_secs(5) {
+        return Err("invalid bootstrap deadline".into());
+    }
+    let until = Instant::now().checked_add(timeout).ok_or("bootstrap deadline overflow")?;
+    deliver_inner(courier, endpoint, record, local, remote, Some(until), crate::supervisor::stopping, true)
+}
+
+fn deliver_inner(
+    courier: &File, endpoint: Endpoint, record: File, local: &Peer, remote: &Peer,
+    until: Option<Instant>, cancelled: impl Fn() -> bool, confirmed: bool,
+) -> Result<()> {
     let mut ready = false;
+    let mut delivered = false;
     while until.is_none_or(|end| Instant::now() < end) {
         if cancelled() {
             return Err("bootstrap cancelled".into());
@@ -463,7 +487,7 @@ pub(crate) fn deliver_until(
         if !local.live() || !remote.live() {
             return Err("bootstrap peer exited".into());
         }
-        if !ready {
+        if !ready || delivered {
             let mut bytes = [0u8; 16];
             // Admit the complete Linux SCM_MAX_FD set into bounded temporary
             // storage, then close and reject it. This avoids depending on an
@@ -478,7 +502,7 @@ pub(crate) fn deliver_until(
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of_val(&control);
+            msg.msg_controllen = std::mem::size_of_val(&control) as _;
             let n = unsafe {
                 libc::recvmsg(
                     courier.as_raw_fd(),
@@ -499,13 +523,13 @@ pub(crate) fn deliver_until(
                 unsafe {
                     let mut c = libc::CMSG_FIRSTHDR(&msg);
                     while !c.is_null() {
-                        if (*c).cmsg_len < libc::CMSG_LEN(0) as usize {
+                        if ((*c).cmsg_len as usize) < libc::CMSG_LEN(0) as usize {
                             bad = true;
                             break;
                         }
                         if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS
                         {
-                            let count = ((*c).cmsg_len - libc::CMSG_LEN(0) as usize)
+                            let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
                                 / std::mem::size_of::<i32>();
                             for i in 0..count {
                                 libc::close(std::ptr::read_unaligned(
@@ -515,7 +539,7 @@ pub(crate) fn deliver_until(
                             bad = true;
                         } else if (*c).cmsg_level == libc::SOL_SOCKET
                             && (*c).cmsg_type == libc::SCM_CREDENTIALS
-                            && (*c).cmsg_len
+                            && (*c).cmsg_len as usize
                                 == libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32)
                                     as usize
                         {
@@ -533,14 +557,19 @@ pub(crate) fn deliver_until(
                         c = libc::CMSG_NXTHDR(&msg, c);
                     }
                 }
-                if bad || found != 1 || n != READY.len() as isize || &bytes[..READY.len()] != READY
+                #[cfg(feature = "scenario-isolated")]
+                let expected: &[u8] = if delivered { ACKNOWLEDGED } else { READY };
+                #[cfg(not(feature = "scenario-isolated"))]
+                let expected: &[u8] = READY;
+                if bad || found != 1 || n != expected.len() as isize || &bytes[..expected.len()] != expected
                 {
-                    return Err("invalid bootstrap readiness or credentials".into());
+                    return Err("invalid bootstrap response or credentials".into());
                 }
+                if delivered { return Ok(()); }
                 ready = true;
             }
         }
-        if ready {
+        if ready && !delivered {
             let fds = [
                 endpoint.channel.as_raw_fd(),
                 endpoint.identity.as_raw_fd(),
@@ -548,21 +577,25 @@ pub(crate) fn deliver_until(
                 record.as_raw_fd(),
             ];
             let mut control = [0usize; 8];
+            #[cfg(feature = "scenario-isolated")]
+            let payload: &[u8] = if confirmed { CONFIRMED_DELIVERY } else { DELIVERY };
+            #[cfg(not(feature = "scenario-isolated"))]
+            let payload: &[u8] = DELIVERY;
             let mut iov = libc::iovec {
-                iov_base: DELIVERY.as_ptr().cast_mut().cast(),
-                iov_len: DELIVERY.len(),
+                iov_base: payload.as_ptr().cast_mut().cast(),
+                iov_len: payload.len(),
             };
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
             msg.msg_controllen =
-                unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds) as u32) } as usize;
+                unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds) as u32) } as _;
             unsafe {
                 let c = libc::CMSG_FIRSTHDR(&msg);
                 (*c).cmsg_level = libc::SOL_SOCKET;
                 (*c).cmsg_type = libc::SCM_RIGHTS;
-                (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as u32) as usize;
+                (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as u32) as _;
                 std::ptr::copy_nonoverlapping(
                     fds.as_ptr().cast::<u8>(),
                     libc::CMSG_DATA(c),
@@ -576,10 +609,11 @@ pub(crate) fn deliver_until(
                     libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
                 )
             };
-            if n == DELIVERY.len() as isize {
-                return Ok(());
+            if n == payload.len() as isize {
+                if !confirmed { return Ok(()); }
+                delivered = true;
             }
-            if n >= 0
+            else if n >= 0
                 || !matches!(
                     std::io::Error::last_os_error().raw_os_error(),
                     Some(libc::EAGAIN | libc::EINTR)
@@ -590,7 +624,7 @@ pub(crate) fn deliver_until(
         }
         let mut p = libc::pollfd {
             fd: courier.as_raw_fd(),
-            events: if ready { libc::POLLOUT } else { libc::POLLIN },
+            events: if ready && !delivered { libc::POLLOUT } else { libc::POLLIN },
             revents: 0,
         };
         unsafe {
@@ -604,6 +638,68 @@ pub(crate) fn deliver_until(
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[cfg(feature = "scenario-isolated")]
+    #[test]
+    fn confirmed_handoff_requires_the_pinned_child_acknowledgement() {
+        let _isolation = crate::FORK_AND_LOCK_TEST.lock().unwrap();
+        for mode in ["confirmed", "bad-ack", "missing-ack", "legacy"] {
+            let [sender, receiver] = carrier().unwrap();
+            let [wake, wait] = carrier().unwrap();
+            let [endpoint, _other] = endpoints().unwrap();
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    libc::close(sender.as_raw_fd()); libc::close(wake.as_raw_fd());
+                    let ready = libc::send(receiver.as_raw_fd(), READY.as_ptr().cast(), READY.len(), libc::MSG_NOSIGNAL);
+                    let mut poll = libc::pollfd { fd: receiver.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    if ready != READY.len() as isize || libc::poll(&mut poll, 1, 3000) != 1 { libc::_exit(1); }
+                    let mut bytes = [0u8; 16]; let mut control = [0usize; 64];
+                    let mut vector = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+                    let mut msg: libc::msghdr = std::mem::zeroed();
+                    msg.msg_iov = &mut vector; msg.msg_iovlen = 1;
+                    msg.msg_control = control.as_mut_ptr().cast(); msg.msg_controllen = std::mem::size_of_val(&control) as _;
+                    let n = libc::recvmsg(receiver.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+                    let mut c = libc::CMSG_FIRSTHDR(&msg);
+                    while !c.is_null() {
+                        if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                            let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<i32>();
+                            for i in 0..count { libc::close(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<i32>().add(i))); }
+                        }
+                        c = libc::CMSG_NXTHDR(&msg, c);
+                    }
+                    let expected = if mode == "legacy" { DELIVERY } else { CONFIRMED_DELIVERY };
+                    if n != expected.len() as isize || &bytes[..expected.len()] != expected { libc::_exit(2); }
+                    if mode == "confirmed" || mode == "bad-ack" {
+                        let reply: &[u8] = if mode == "confirmed" { ACKNOWLEDGED } else { b"BAD--ACK" };
+                        if libc::send(receiver.as_raw_fd(), reply.as_ptr().cast(), reply.len(), libc::MSG_NOSIGNAL) != reply.len() as isize { libc::_exit(3); }
+                    }
+                    let mut signal = libc::pollfd { fd: wait.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    libc::poll(&mut signal, 1, 3000); libc::_exit(0);
+                }
+            }
+            drop(receiver); drop(wait);
+            struct Reap(libc::pid_t);
+            impl Drop for Reap { fn drop(&mut self) { if self.0 > 0 { unsafe { libc::kill(self.0, libc::SIGKILL); libc::waitpid(self.0, std::ptr::null_mut(), 0); } } } }
+            let mut reap = Reap(child);
+            let peer = |pid| Peer { credentials: Credentials { pid, uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
+                lifetime: owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32).unwrap(),
+                // Component test uses a stable object; the production Peer::pin still checks the time namespace.
+                clock: File::open("/dev/null").unwrap() };
+            let local = peer(child as u32); let remote = peer(std::process::id());
+            let binding = Binding::fresh([1; 16], [2; 16], [3; 16], [4; 16], [5; 32]).unwrap();
+            let limits = Limits { request_bytes: 32, response_bytes: 32, request_ns: 1000,
+                session_until_ns: monotonic_ns().unwrap() + 2_000_000_000 };
+            let record = endpoint.bootstrap(binding, limits, &local, &remote).unwrap();
+            let result = if mode == "legacy" { deliver(&sender, endpoint, record, &local, &remote, Duration::from_millis(300)) }
+                else { deliver_confirmed(&sender, endpoint, record, &local, &remote, Duration::from_millis(300)) };
+            assert_eq!(result.is_ok(), mode == "confirmed" || mode == "legacy", "{mode}: {result:?}");
+            drop(wake);
+            let mut status = 0; assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child); reap.0 = 0;
+            assert_eq!(status, 0, "{mode}");
+        }
+    }
     #[test]
     fn maximum_descriptor_injection_is_closed_and_denied() {
         let _isolation = crate::FORK_AND_LOCK_TEST.lock().unwrap();
@@ -636,11 +732,11 @@ mod tests {
                 message.msg_iovlen = 1;
                 message.msg_control = control.as_mut_ptr().cast();
                 message.msg_controllen =
-                    libc::CMSG_SPACE(std::mem::size_of_val(&files) as u32) as usize;
+                    libc::CMSG_SPACE(std::mem::size_of_val(&files) as u32) as _;
                 let c = libc::CMSG_FIRSTHDR(&message);
                 (*c).cmsg_level = libc::SOL_SOCKET;
                 (*c).cmsg_type = libc::SCM_RIGHTS;
-                (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&files) as u32) as usize;
+                (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&files) as u32) as _;
                 std::ptr::copy_nonoverlapping(
                     files.as_ptr().cast::<u8>(),
                     libc::CMSG_DATA(c),

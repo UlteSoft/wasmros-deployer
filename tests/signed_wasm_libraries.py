@@ -16,6 +16,19 @@ sys.dont_write_bytecode = True
 from vendor_qualification import qualification_environment
 
 
+def declare_chain(deployment, main, bridge, leaf):
+    """Declare dependents first so the deployer must derive the actual preload order."""
+    root = ET.Element("deployment", {"id": "chain"})
+    vm = ET.SubElement(root, "vm", {**main, "id": "body", "engine": "interpreter", "uid": "12001",
+        "gid": "12001", "memory-bytes": "268435456", "pids": "16"})
+    ET.SubElement(vm, "requires", {"module": "calc"})
+    library = ET.SubElement(vm, "library", {**bridge, "namespace": "calc"})
+    ET.SubElement(library, "requires", {"module": "leaf"})
+    ET.SubElement(vm, "library", {**leaf, "namespace": "leaf"})
+    ET.ElementTree(root).write(deployment)
+    return root
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("deployer", "cosign", "vm", "vm-source", "output", "trust-directory"):
@@ -101,15 +114,7 @@ def main():
                 "policy": policy.name, "vm-policy": "runtime.policy"}
 
     def configure(main="main", leaf_file=None, leaf_id=None):
-        root = ET.Element("deployment", {"id": "chain"})
-        vm = ET.SubElement(root, "vm", {**declaration(main), "id": "body", "engine": "interpreter", "uid": "12001",
-            "gid": "12001", "memory-bytes": "268435456", "pids": "16"})
-        ET.SubElement(vm, "requires", {"module": "calc"})
-        bridge = ET.SubElement(vm, "library", {**declaration("bridge"), "namespace": "calc"})
-        ET.SubElement(bridge, "requires", {"module": "leaf"})
-        ET.SubElement(vm, "library", {**declaration("leaf", leaf_file, leaf_id), "namespace": "leaf"})
-        ET.ElementTree(root).write(deployment)
-        return root
+        return declare_chain(deployment, declaration(main), declaration("bridge"), declaration("leaf", leaf_file, leaf_id))
 
     def preview(label, *options, success=True, message=None, action="verify"):
         args1 = [args.deployer, action, deployment, "--policy-root", pol]

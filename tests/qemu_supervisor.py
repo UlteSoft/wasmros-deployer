@@ -107,9 +107,10 @@ def main():
     for path,target in ((Path('/bin/busybox'),'/bin/busybox'),(Path('/usr/bin/strace'),'/bin/strace'),(args.deployer,'/bin/wros-deployer'),
                         (args.vm,'/bin/uwvm2-ros'),(args.cosign,'/bin/cosign'),(peer,'/bin/supervisor-peer')):
         binary(path.resolve(),target)
-    for app in ('sh','mount','mkdir','chmod','chown','sha256sum','grep','cat','cut','sleep','poweroff','rmdir','wc','tail','awk','cp','dd','ln','rm'):
+    for app in ('sh','mount','mkdir','chmod','chown','sha256sum','grep','cat','cut','sleep','poweroff','rmdir','wc','tail','awk','cp','dd','ln','rm','sed','sort'):
         (root/'bin'/app).symlink_to('busybox')
     copy(source/'qemu_supervisor_guest.sh','/init')
+    copy(source/'support/offline_lock.sh','/bin/offline-lock.sh',0o644)
     review_terminal=build_review_terminal(root)
     for name in ('body.wasm','unsigned.wasm'):
         copy(args.admission_fixture/'bundle'/name,'/bundle/'+name,0o644)
@@ -173,7 +174,7 @@ def main():
           '-kernel',str(args.kernel),'-initrd',str(archive),'-append',
           'console=ttyS0 quiet panic=-1 rdinit=/init cgroup_no_v1=all']
     result={'complete':False,'scope':'x86_64 disposable kernel, no physical robot or systemd recovery qualification',
-            'sdk_memory_bytes':args.sdk_memory_bytes,'sdk_engine':args.sdk_engine,'argv':argv,'compile':compile_argv,'inputs':{str(path.resolve()):digest(path) for path in [args.kernel,args.bios,args.deployer,args.vm,args.cosign,args.sdk_module,source/'qemu_supervisor_guest.sh',source/'supervisor_peer.c',review_terminal,Path(__file__)]}}
+            'sdk_memory_bytes':args.sdk_memory_bytes,'sdk_engine':args.sdk_engine,'argv':argv,'compile':compile_argv,'inputs':{str(path.resolve()):digest(path) for path in [args.kernel,args.bios,args.deployer,args.vm,args.cosign,args.sdk_module,source/'qemu_supervisor_guest.sh',source/'support/offline_lock.sh',source/'supervisor_peer.c',review_terminal,Path(__file__)]}}
     receipt=args.output/'results.json'
     result['guest_time_limit_seconds'] = args.guest_timeout_seconds
     result['accelerator'] = args.accelerator
