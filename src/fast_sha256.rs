@@ -195,7 +195,7 @@ impl FastSha256 {
         Self(Inner::Software(Sha256::new()))
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         match &mut self.0 {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Inner::ShaNi {
@@ -204,6 +204,7 @@ impl FastSha256 {
                 buf_len,
                 total_len,
             } => {
+                let mut data = data;
                 *total_len = total_len.wrapping_add(data.len() as u64);
                 if *buf_len > 0 {
                     let take = (64 - *buf_len).min(data.len());
@@ -339,50 +340,95 @@ pub fn sha256_file_fd(file: &File, max_bytes: Option<u64>) -> Result<(String, u6
                 let n_magic = slice.len().min(4);
                 magic[..n_magic].copy_from_slice(&slice[..n_magic]);
                 let hex = sha256_hex(slice);
-                let after = file.metadata().map_err(|e| e.to_string())?;
-                if before.dev() != after.dev()
-                    || before.ino() != after.ino()
-                    || before.size() != after.size()
-                    || before.mtime() != after.mtime()
-                    || before.mtime_nsec() != after.mtime_nsec()
-                    || before.ctime() != after.ctime()
-                    || before.ctime_nsec() != after.ctime_nsec()
-                {
-                    return Err("file changed during mapped SHA-256 read".into());
-                }
+                verify_snapshot(file, &before)?;
                 return Ok((hex, size, magic));
             }
+            // A mapping at address zero cannot back a Rust slice.
+            if ptr.is_null() {
+                unsafe { libc::munmap(ptr, map_len); }
+            }
         }
-        // Fallback when mmap is declined (e.g. non-mappable special object).
-        let mut hasher = FastSha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut offset = 0u64;
-        loop {
-            let n = file.read_at(&mut buf, offset).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            if offset < 4 {
-                let start = offset as usize;
-                let take = (4 - start).min(n);
-                magic[start..start + take].copy_from_slice(&buf[..take]);
-            }
-            offset = offset.checked_add(n as u64).ok_or("SHA-256 size overflow")?;
-            if let Some(cap) = max_bytes {
-                if offset > cap {
-                    return Err(format!("file size {offset} exceeds cap {cap}"));
-                }
-            }
-            hasher.update(&buf[..n]);
-        }
-        return Ok((hasher.finalize_hex(), offset, magic));
     }
-    Ok((sha256_hex(&[]), 0, magic))
+    hash_positional(file, &before)
+}
+
+fn verify_snapshot(file: &File, before: &std::fs::Metadata) -> Result<()> {
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.size() != after.size()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err("file changed during SHA-256 read".into());
+    }
+    Ok(())
+}
+
+// Bound the fallback by the approved initial length, even when the file
+// grows during the read. Do not consume or alter the descriptor's offset.
+fn hash_positional(file: &File, before: &std::fs::Metadata) -> Result<(String, u64, [u8; 4])> {
+    let mut magic = [0u8; 4];
+    let mut hasher = FastSha256::new();
+    let size = before.len();
+    let mut buf = vec![0u8; size.min(256 * 1024) as usize];
+    let mut offset = 0u64;
+    while offset < size {
+        let remaining = (size - offset).min(buf.len() as u64) as usize;
+        let n = match file.read_at(&mut buf[..remaining], offset) {
+            Ok(0) => return Err("file truncated during SHA-256 read".into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if offset < 4 {
+            let start = offset as usize;
+            let take = (4 - start).min(n);
+            magic[start..start + take].copy_from_slice(&buf[..take]);
+        }
+        hasher.update(&buf[..n]);
+        offset += n as u64;
+    }
+    verify_snapshot(file, before)?;
+    Ok((hasher.finalize_hex(), size, magic))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_matches_mapping_and_rejects_size_changes() {
+        use std::io::{Seek, SeekFrom};
+        let path = std::env::temp_dir().join(format!("wros-sha256-{}", std::process::id()));
+        let mut file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.seek(SeekFrom::Start(13)).unwrap();
+        let data = (0..(1 << 20) + 9).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
+        for size in [0, 1, 3, 4, 64, 262143, 262144, 262145, data.len()] {
+            file.set_len(0).unwrap();
+            file.write_all_at(&data[..size], 0).unwrap();
+            let length = size as u64;
+            let meta = file.metadata().unwrap();
+            let mapped = sha256_file_fd(&file, Some(length)).unwrap();
+            assert_eq!(hash_positional(&file, &meta).unwrap(), mapped);
+            assert_eq!(mapped.0, format!("{:x}", Sha256::digest(&data[..size])));
+            assert_eq!(mapped.1, length);
+            let mut magic = [0; 4];
+            magic[..size.min(4)].copy_from_slice(&data[..size.min(4)]);
+            assert_eq!(mapped.2, magic);
+            assert_eq!(file.stream_position().unwrap(), 13);
+            file.set_len(length + 1).unwrap();
+            assert!(hash_positional(&file, &meta).is_err());
+            assert!(sha256_file_fd(&file, Some(length)).is_err());
+            if size != 0 {
+                file.set_len(length - 1).unwrap();
+                assert!(hash_positional(&file, &meta).is_err());
+            }
+        }
+    }
 
     #[test]
     fn fast_sha256_matches_sha2_across_boundaries() {
