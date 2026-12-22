@@ -138,7 +138,7 @@ fn corrupt(file: File, offset: usize) -> File {
 }
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    assert!(matches!(args.len(), 5 | 7), "runtime peer module mode [engine WSEA-policy]");
+    assert!(matches!(args.len(), 5 | 7 | 8), "runtime peer module mode [engine route-or-policy [state-policy]]");
     let mode = &args[4];
     assert!([
         "success",
@@ -154,6 +154,13 @@ fn main() {
     .contains(&mode.as_str()));
     let aimdk = args.get(6).and_then(|r| wros_deployer::agibot::Route::find(r));
     let unitree = args.len() == 7 && aimdk.is_none();
+    // The optional eighth argument is only valid for a signed read-only
+    // Robot State replay. Keep the route key separate from the WSEA policy.
+    if args.len() == 8 {
+        assert!(aimdk.is_some_and(|route| route.operation == "robot_state.read"));
+        assert!(matches!(args[5].as_str(), "--runtime-int" | "--runtime-aot"));
+        assert!(std::path::Path::new(&args[7]).is_absolute());
+    }
     let root = unsafe { libc::geteuid() == 0 };
     if unitree {
         assert!(root && std::env::var_os("WROS_TEST_CHILD_CGROUP_ROOT").is_some());
@@ -230,7 +237,7 @@ fn main() {
     command.args([
         "--wasm-set-main-module-name",
         "main",
-        if args.len()==7 { &args[5] } else { "--runtime-int" },
+        if args.len() >= 7 { &args[5] } else { "--runtime-int" },
         "--ros-scene-create",
         "robot",
         "--ros-scene-bind",
@@ -272,8 +279,7 @@ fn main() {
         "1048576",
     ]);
     if let Some(route)=aimdk {
-        // The Rust state fixture has one explicitly declared custom-page
-        // secondary. Its stdin barrier still uses the primary WASIp1 ABI.
+        // Only the stdin barrier depends on the fixture's primary WASIp1 ABI.
         let mut barrier = "fd_read";
         if route.operation == "robot_state.read" {
             // The full-system test may use the same AOT policy as a reviewed
@@ -285,13 +291,18 @@ fn main() {
                     command.args(["--wasm-policy-global", "runtime.llvm.policy", &policy]);
                 }
             }
+            // Match the managed CLI for every state guest. Secondary memory
+            // features are independent of language and of the stdin ABI.
+            command.args([
+                "--wasm-policy-global", "parser.custom-page-sizes", "on",
+                "--wasm-policy-global", "parser.threads", "on",
+            ]);
             if let Some(target) = std::env::var_os("WROS_TEST_STATE_RUST_TARGET") {
                 barrier = match target.to_str() {
                     Some("wasm32") => "fd_read",
                     Some("wasm64" | "wasm64_adm16") => "fd_read_wasm64",
                     _ => panic!("invalid Robot State test target"),
                 };
-                command.args(["--wasm-policy-global", "parser.custom-page-sizes", "on"]);
             }
         }
         let child=route.namespace();
@@ -343,6 +354,9 @@ fn main() {
             "--debug-fault-action", "exit",
             "--secure", "module", &args[3], &args[6],
         ]);
+    }
+    if let Some(policy) = args.get(7) {
+        command.args(["--secure", "module", &args[3], policy]);
     }
     command.args(["--run", &args[3]]);
     prepare(
