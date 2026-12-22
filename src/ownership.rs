@@ -303,7 +303,7 @@ fn registry() -> Result<File> {
     // relative to the pinned descriptor; never follow a registry symlink.
     if Path::new("/run")
         .canonicalize()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("identity registry: cannot resolve /run: {e}"))?
         != Path::new("/run")
     {
         return Err("host identity registry requires a non-aliased /run".into());
@@ -312,18 +312,19 @@ fn registry() -> Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open("/run")
-        .map_err(|e| e.to_string())?;
-    let info = run.metadata().map_err(|e| e.to_string())?;
+        .map_err(|e| format!("identity registry: cannot open /run: {e}"))?;
+    let info = run.metadata().map_err(|e| format!("identity registry: cannot stat /run: {e}"))?;
     if info.uid() != 0 || info.mode() & 0o022 != 0 {
         return Err("/run must be root-owned and not writable by guests".into());
     }
-    if unsafe { libc::mkdirat(run.as_raw_fd(), c"wros-ownership".as_ptr(), 0o700) } != 0
-        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
-    {
-        return Err(std::io::Error::last_os_error().to_string());
+    if unsafe { libc::mkdirat(run.as_raw_fd(), c"wros-ownership".as_ptr(), 0o700) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(format!("identity registry: cannot create wros-ownership: {error}"));
+        }
     }
     let directory = open_at(&run, "wros-ownership", libc::O_RDONLY | libc::O_DIRECTORY)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("identity registry: cannot open wros-ownership: {e}"))?;
     private(&directory, true)?;
     Ok(directory)
 }
